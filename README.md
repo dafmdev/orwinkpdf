@@ -8,7 +8,7 @@ Diseñado para maximizar exactitud visual, robustez ante documentos maliciosos, 
 
 ## Resultados verificados en `pdf-arena` (semilla oficial `4242`, `1008 px`)
 
-Compilado con FTLC `0.4.25` + **PGO** (`--pgo-train`):
+Compilado con FTLC `0.4.26` + **PGO** (`--pgo-train`):
 
 | Categoría | OrwinkPDF (C++23 + FTLC) | Estado |
 | :--- | :---: | :---: |
@@ -81,7 +81,7 @@ Compatible con **Linux (x86-64 / ARM64)** y **macOS (Apple Silicon ARM64)** sin 
 
 ```bash
 # Instalar FTLC de forma aislada en el proyecto (opcional)
-FTLC_HOME=./.ftlc curl -fsSL https://ftlc.sh | bash
+FTLC_INSTALL=./.ftlc curl -fsSL https://ftlc.sh | bash
 
 # Compilar versión optimizada (-std=c++23 -O3 -march=native / -mcpu=native -pthread)
 make

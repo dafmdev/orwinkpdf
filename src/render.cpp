@@ -299,7 +299,6 @@ private:
     inline bool draw_fast_micro_rect(double rx, double ry, double rw, double rh, const RGBA& col) noexcept;
 
     // Text object state (BT..ET)
-    bool in_text_ = false;
     Mat tm_ = Mat::identity();
     Mat tlm_ = Mat::identity();
     raster::Path text_clip_path_;
@@ -3244,7 +3243,6 @@ void Interpreter::exec_op(std::string_view op, std::vector<pdf::PdfObj>& ops,
     }
     // Text object operators
     else if (op == "BT") {
-        in_text_ = true;
         tm_ = Mat::identity();
         tlm_ = Mat::identity();
         text_clip_path_.clear();
@@ -3258,7 +3256,6 @@ void Interpreter::exec_op(std::string_view op, std::vector<pdf::PdfObj>& ops,
             text_clip_path_.clear();
             has_text_clip_ = false;
         }
-        in_text_ = false;
     } else if (op == "Tf" && ops.size() >= 2 && ops[0].is_name()) {
         gs_.font_size = op_num(ops, 1, 12.0);
         pdf::PdfObj fd = doc_.dict_get_resolved(resources, "Font");
@@ -3642,7 +3639,7 @@ void Interpreter::run_stream(std::span<const uint8_t> data, const pdf::PdfObj& r
                 }
                 if (op == "BT") {
                     if (!clip_chain_.empty()) flush_clip_chain();
-                    in_text_ = true; tm_ = Mat::identity(); tlm_ = Mat::identity();
+                    tm_ = Mat::identity(); tlm_ = Mat::identity();
                     text_clip_path_.clear(); has_text_clip_ = false;
                     n_fnums = 0; continue;
                 }
@@ -3654,7 +3651,7 @@ void Interpreter::run_stream(std::span<const uint8_t> data, const pdf::PdfObj& r
                         comp::clip_intersect(gs_.clip, cov, surf_->width, surf_->height);
                         text_clip_path_.clear(); has_text_clip_ = false;
                     }
-                    in_text_ = false; n_fnums = 0; continue;
+                    n_fnums = 0; continue;
                 }
                 if (op == "Td" && n_fnums >= 2) {
                     tlm_ = Mat::translate(fnums[0], fnums[1]).concat(tlm_);
@@ -4085,7 +4082,7 @@ void Interpreter::run_stream_inflate(std::span<const uint8_t> compressed, const 
                 }
                 if (op == "BT") {
                     if (!clip_chain_.empty()) flush_clip_chain();
-                    in_text_ = true; tm_ = Mat::identity(); tlm_ = Mat::identity();
+                    tm_ = Mat::identity(); tlm_ = Mat::identity();
                     text_clip_path_.clear(); has_text_clip_ = false;
                     n_fnums = 0; continue;
                 }
@@ -4097,7 +4094,7 @@ void Interpreter::run_stream_inflate(std::span<const uint8_t> compressed, const 
                         comp::clip_intersect(gs_.clip, cov, surf_->width, surf_->height);
                         text_clip_path_.clear(); has_text_clip_ = false;
                     }
-                    in_text_ = false; n_fnums = 0; continue;
+                    n_fnums = 0; continue;
                 }
                 if (op == "Td" && n_fnums >= 2) {
                     tlm_ = Mat::translate(fnums[0], fnums[1]).concat(tlm_);
