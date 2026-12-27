@@ -1,0 +1,899 @@
+#include "shading.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace orwink::shading {
+
+namespace {
+
+inline void eval_shading_color(const Shading& sh, const double* in, int in_dim,
+                               float& r, float& g, float& b) noexcept {
+    double in_pad[16]{};
+    for (int i = 0; i < in_dim && i < 16; ++i) in_pad[i] = in[i];
+    double comps[16]{};
+    if (!sh.fns.empty()) {
+        if (sh.fns.size() == 1) {
+            if (sh.fns[0]->m <= 16 && sh.fns[0]->n <= 16) {
+                sh.fns[0]->eval(in_pad, comps);
+            }
+        } else {
+            for (size_t i = 0; i < sh.fns.size() && i < 16; ++i) {
+                double tmp[16]{};
+                if (sh.fns[i]->m <= 16 && sh.fns[i]->n <= 16) {
+                    sh.fns[i]->eval(in_pad, tmp);
+                }
+                comps[i] = tmp[0];
+            }
+        }
+        sh.cs->to_rgb(comps, r, g, b);
+    } else {
+        for (int i = 0; i < in_dim && i < 16; ++i) comps[i] = in[i];
+        sh.cs->to_rgb(comps, r, g, b);
+    }
+}
+
+struct BitReader {
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    size_t bit_pos = 0;
+
+    bool has_bits(size_t n) const noexcept { return bit_pos + n <= size * 8; }
+
+    uint32_t read(int bits) noexcept {
+        if (bits <= 0 || !has_bits(static_cast<size_t>(bits))) return 0;
+        uint32_t v = 0;
+        for (int i = 0; i < bits; ++i) {
+            size_t bp = bit_pos + i;
+            v = (v << 1) | ((data[bp >> 3] >> (7 - (bp & 7))) & 1u);
+        }
+        bit_pos += bits;
+        return v;
+    }
+
+    void align_byte() noexcept {
+        size_t rem = bit_pos & 7;
+        if (rem) bit_pos += (8 - rem);
+    }
+};
+
+struct MeshVertex {
+    double x = 0.0, y = 0.0;
+    double c[16]{};
+    int nc = 0;
+};
+
+inline double decode_val(uint32_t raw, int bits, double dmin, double dmax) noexcept {
+    double denom = (bits >= 32) ? 4294967295.0 : static_cast<double>((1ULL << bits) - 1ULL);
+    return dmin + (static_cast<double>(raw) / denom) * (dmax - dmin);
+}
+
+bool read_vertex(BitReader& br, const Shading& sh, int nc, MeshVertex& out) {
+    if (!br.has_bits(static_cast<size_t>(2 * sh.bits_per_coord + nc * sh.bits_per_comp))) return false;
+    uint32_t rx = br.read(sh.bits_per_coord);
+    uint32_t ry = br.read(sh.bits_per_coord);
+    out.x = decode_val(rx, sh.bits_per_coord, sh.decode[0], sh.decode[1]);
+    out.y = decode_val(ry, sh.bits_per_coord, sh.decode[2], sh.decode[3]);
+    out.nc = nc;
+    for (int i = 0; i < nc; ++i) {
+        uint32_t rc = br.read(sh.bits_per_comp);
+        double cmin = (static_cast<size_t>(4 + 2 * i + 1) < sh.decode.size()) ? sh.decode[4 + 2 * i] : 0.0;
+        double cmax = (static_cast<size_t>(4 + 2 * i + 1) < sh.decode.size()) ? sh.decode[4 + 2 * i + 1] : 1.0;
+        out.c[i] = decode_val(rc, sh.bits_per_comp, cmin, cmax);
+    }
+    return true;
+}
+
+struct FastDevVtx {
+    float x, y;
+    float r, g, b;
+};
+
+inline void raster_tri_rgb_fast(const FastDevVtx& v0, const FastDevVtx& v1, const FastDevVtx& v2,
+                                float alpha, comp::BlendMode bm,
+                                comp::Surface& surf, const float* clip_m, const float* sm_m,
+                                const raster::CoverageMask* mask_override,
+                                int x0_lim, int y0_lim, int x1_lim, int y1_lim) noexcept {
+    float min_y = std::min({v0.y, v1.y, v2.y});
+    float max_y = std::max({v0.y, v1.y, v2.y});
+    int by0 = std::max(y0_lim, static_cast<int>(std::ceil(min_y - 0.5001f)));
+    int by1 = std::min(y1_lim, static_cast<int>(std::floor(max_y - 0.4999f)) + 1);
+    if (by0 >= by1) return;
+
+    float min_x = std::min({v0.x, v1.x, v2.x});
+    float max_x = std::max({v0.x, v1.x, v2.x});
+    int bx0 = std::max(x0_lim, static_cast<int>(std::ceil(min_x - 0.5001f)));
+    int bx1 = std::min(x1_lim, static_cast<int>(std::floor(max_x - 0.4999f)) + 1);
+    if (bx0 >= bx1) return;
+
+    float area = (v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y);
+    if (std::abs(area) < 1e-10f) return;
+    float inv_area = 1.0f / area;
+
+    const bool fast_opaque = (bm == comp::BlendMode::Normal && alpha >= 0.9999f && !clip_m && !sm_m && !mask_override);
+    const int W = surf.width;
+
+    for (int y = by0; y < by1; ++y) {
+        float py = static_cast<float>(y) + 0.5f;
+        size_t row_off = static_cast<size_t>(y) * W;
+        for (int x = bx0; x < bx1; ++x) {
+            float px = static_cast<float>(x) + 0.5f;
+            float w0 = ((v1.x - px) * (v2.y - py) - (v2.x - px) * (v1.y - py)) * inv_area;
+            if (w0 < -1e-5f) continue;
+            float w1 = ((v2.x - px) * (v0.y - py) - (v0.x - px) * (v2.y - py)) * inv_area;
+            if (w1 < -1e-5f) continue;
+            float w2 = 1.0f - w0 - w1;
+            if (w2 < -1e-5f) continue;
+
+            float r = clamp01(w0 * v0.r + w1 * v1.r + w2 * v2.r);
+            float g = clamp01(w0 * v0.g + w1 * v1.g + w2 * v2.g);
+            float b = clamp01(w0 * v0.b + w1 * v1.b + w2 * v2.b);
+            size_t idx = row_off + x;
+            if (fast_opaque) {
+                surf.pixels[idx] = {r, g, b, 1.0f};
+                continue;
+            }
+            float cov = 1.0f;
+            if (mask_override) {
+                if (x < mask_override->x0 || x >= mask_override->x1 ||
+                    y < mask_override->y0 || y >= mask_override->y1) continue;
+                cov = mask_override->cov[static_cast<size_t>(y - mask_override->y0) * mask_override->width() + (x - mask_override->x0)];
+                if (cov <= 0.0f) continue;
+            }
+            if (clip_m) { cov *= clip_m[idx]; if (cov <= 0.0f) continue; }
+            if (sm_m) { cov *= sm_m[idx]; if (cov <= 0.0f) continue; }
+            surf.pixels[idx] = comp::blend_pixel(surf.pixels[idx], {r, g, b, alpha}, cov, bm);
+        }
+    }
+}
+
+void raster_gouraud_triangle(const Shading& sh, const MeshVertex& v0, const MeshVertex& v1, const MeshVertex& v2,
+                             const Mat& ctm, float alpha, comp::BlendMode bm,
+                             comp::Surface& surf, const comp::ClipState& clip,
+                             const comp::SoftMask* smask, const raster::CoverageMask* mask_override,
+                             int x0_lim, int y0_lim, int x1_lim, int y1_lim) {
+    Vec2 p0 = ctm.apply(v0.x, v0.y);
+    Vec2 p1 = ctm.apply(v1.x, v1.y);
+    Vec2 p2 = ctm.apply(v2.x, v2.y);
+
+    double area = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
+    if (std::abs(area) < 1e-12) return;
+    double inv_area = 1.0 / area;
+
+    int bx0 = std::max(x0_lim, static_cast<int>(std::floor(std::min({p0.x, p1.x, p2.x}))));
+    int by0 = std::max(y0_lim, static_cast<int>(std::floor(std::min({p0.y, p1.y, p2.y}))));
+    int bx1 = std::min(x1_lim, static_cast<int>(std::ceil(std::max({p0.x, p1.x, p2.x}))));
+    int by1 = std::min(y1_lim, static_cast<int>(std::ceil(std::max({p0.y, p1.y, p2.y}))));
+    if (bx0 >= bx1 || by0 >= by1) return;
+
+    const float* clip_m = (clip.has_mask && clip.mask) ? clip.mask->data() : nullptr;
+    const float* sm_m = (smask && smask->width == surf.width && smask->height == surf.height)
+                        ? smask->alpha.data() : nullptr;
+    const int nc = v0.nc;
+
+    for (int y = by0; y < by1; ++y) {
+        double py = static_cast<double>(y) + 0.5;
+        size_t row_off = static_cast<size_t>(y) * surf.width;
+        for (int x = bx0; x < bx1; ++x) {
+            double px = static_cast<double>(x) + 0.5;
+            double w0 = ((p1.x - px) * (p2.y - py) - (p2.x - px) * (p1.y - py)) * inv_area;
+            double w1 = ((p2.x - px) * (p0.y - py) - (p0.x - px) * (p2.y - py)) * inv_area;
+            double w2 = 1.0 - w0 - w1;
+            if (w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6) continue;
+
+            float cov = 1.0f;
+            if (mask_override) {
+                if (x < mask_override->x0 || x >= mask_override->x1 ||
+                    y < mask_override->y0 || y >= mask_override->y1) continue;
+                cov = mask_override->cov[static_cast<size_t>(y - mask_override->y0) * mask_override->width() + (x - mask_override->x0)];
+                if (cov <= 0.0f) continue;
+            }
+            size_t idx = row_off + x;
+            if (clip_m) { cov *= clip_m[idx]; if (cov <= 0.0f) continue; }
+            if (sm_m) { cov *= sm_m[idx]; if (cov <= 0.0f) continue; }
+
+            double comps[16];
+            for (int c = 0; c < nc; ++c) {
+                comps[c] = w0 * v0.c[c] + w1 * v1.c[c] + w2 * v2.c[c];
+            }
+            float r, g, b;
+            eval_shading_color(sh, comps, nc, r, g, b);
+            surf.pixels[idx] = comp::blend_pixel(surf.pixels[idx], {r, g, b, alpha}, cov, bm);
+        }
+    }
+}
+
+// Evaluate bicubic tensor-product patch (4x4 control points) at (u, v) in [0, 1]^2
+inline Vec2 eval_tensor_pt(const Vec2 p[4][4], double u, double v) noexcept {
+    auto b = [](double t, double out[4]) {
+        double it = 1.0 - t;
+        out[0] = it * it * it;
+        out[1] = 3.0 * t * it * it;
+        out[2] = 3.0 * t * t * it;
+        out[3] = t * t * t;
+    };
+    double bu[4], bv[4];
+    b(u, bu); b(v, bv);
+    Vec2 res{0, 0};
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            double w = bu[i] * bv[j];
+            res.x += w * p[i][j].x;
+            res.y += w * p[i][j].y;
+        }
+    }
+    return res;
+}
+
+void raster_tensor_patch(const Shading& sh, const Vec2 p[4][4], const double c[4][16], int nc,
+                         const Mat& ctm, float alpha, comp::BlendMode bm,
+                         comp::Surface& surf, const comp::ClipState& clip,
+                         const comp::SoftMask* smask, const raster::CoverageMask* mask_override,
+                         int x0_lim, int y0_lim, int x1_lim, int y1_lim) {
+    // Estimate device-space extent to pick subdivision grid N
+    Rect rb = Rect::empty();
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            rb.include(ctm.apply(p[i][j]));
+    double span = std::max(rb.width(), rb.height());
+    int N = std::clamp(static_cast<int>(std::ceil(span / 4.0)), 4, 32);
+
+    std::vector<MeshVertex> grid(static_cast<size_t>(N + 1) * (N + 1));
+    for (int iv = 0; iv <= N; ++iv) {
+        double v = static_cast<double>(iv) / static_cast<double>(N);
+        for (int iu = 0; iu <= N; ++iu) {
+            double u = static_cast<double>(iu) / static_cast<double>(N);
+            MeshVertex& mv = grid[static_cast<size_t>(iv) * (N + 1) + iu];
+            Vec2 pt = eval_tensor_pt(p, u, v);
+            mv.x = pt.x; mv.y = pt.y;
+            mv.nc = nc;
+            // Bilinear color interpolation across the 4 corners: c[0]=(0,0), c[1]=(0,1), c[2]=(1,1), c[3]=(1,0)
+            double w00 = (1.0 - u) * (1.0 - v);
+            double w01 = (1.0 - u) * v;
+            double w11 = u * v;
+            double w10 = u * (1.0 - v);
+            for (int k = 0; k < nc; ++k) {
+                mv.c[k] = w00 * c[0][k] + w01 * c[1][k] + w11 * c[2][k] + w10 * c[3][k];
+            }
+        }
+    }
+    for (int iv = 0; iv < N; ++iv) {
+        for (int iu = 0; iu < N; ++iu) {
+            const auto& v00 = grid[static_cast<size_t>(iv) * (N + 1) + iu];
+            const auto& v10 = grid[static_cast<size_t>(iv) * (N + 1) + iu + 1];
+            const auto& v01 = grid[static_cast<size_t>(iv + 1) * (N + 1) + iu];
+            const auto& v11 = grid[static_cast<size_t>(iv + 1) * (N + 1) + iu + 1];
+            raster_gouraud_triangle(sh, v00, v10, v11, ctm, alpha, bm, surf, clip, smask, mask_override, x0_lim, y0_lim, x1_lim, y1_lim);
+            raster_gouraud_triangle(sh, v00, v11, v01, ctm, alpha, bm, surf, clip, smask, mask_override, x0_lim, y0_lim, x1_lim, y1_lim);
+        }
+    }
+}
+
+} // namespace
+
+std::shared_ptr<Shading> parse_shading(pdf::Document& doc, const pdf::PdfObj& sh_obj,
+                                       const pdf::PdfObj* resources) {
+    pdf::PdfObj obj = doc.resolve(sh_obj);
+    if (!obj.is_dict() && !obj.is_stream()) return nullptr;
+
+    auto sh = std::make_shared<Shading>();
+    sh->type = static_cast<int>(doc.dict_get_resolved(obj, "ShadingType").as_int(0));
+    if (sh->type < 1 || sh->type > 7) return nullptr;
+
+    if (const pdf::PdfObj* cso = obj.dict_get("ColorSpace")) {
+        sh->cs = color::parse_colorspace(doc, *cso, resources);
+    } else {
+        sh->cs = color::make_device_rgb();
+    }
+
+    if (const pdf::PdfObj* bg = obj.dict_get("Background")) {
+        pdf::PdfObj bga = doc.resolve(*bg);
+        if (bga.is_array() && static_cast<int>(bga.arr->size()) >= sh->cs->n_comps) {
+            double c[16]{};
+            for (int i = 0; i < sh->cs->n_comps && i < 16; ++i) {
+                c[i] = doc.resolve((*bga.arr)[i]).as_num(0.0);
+            }
+            float r, g, b;
+            sh->cs->to_rgb(c, r, g, b);
+            sh->background = {r, g, b, 1.0f};
+            sh->has_background = true;
+        }
+    }
+
+    if (const pdf::PdfObj* bb = obj.dict_get("BBox")) {
+        if (doc.parse_rect(*bb, sh->bbox)) sh->has_bbox = true;
+    }
+
+    // Parse Function (single or array)
+    if (const pdf::PdfObj* fn = obj.dict_get("Function")) {
+        pdf::PdfObj rf = doc.resolve(*fn);
+        if (rf.is_array()) {
+            for (const auto& el : *rf.arr) {
+                auto f = psfn::parse_function(doc, el);
+                if (f) sh->fns.push_back(std::move(f));
+            }
+        } else {
+            auto f = psfn::parse_function(doc, rf);
+            if (f) sh->fns.push_back(std::move(f));
+        }
+    }
+
+    if (sh->type == 1) {
+        pdf::PdfObj dom = doc.dict_get_resolved(obj, "Domain");
+        if (dom.is_array() && dom.arr->size() >= 4) {
+            for (int i = 0; i < 4; ++i) sh->domain[i] = doc.resolve((*dom.arr)[i]).as_num(i & 1 ? 1.0 : 0.0);
+        }
+        pdf::PdfObj mat = doc.dict_get_resolved(obj, "Matrix");
+        if (mat.is_array() && mat.arr->size() >= 6) {
+            sh->fn_matrix = {
+                doc.resolve((*mat.arr)[0]).as_num(1.0), doc.resolve((*mat.arr)[1]).as_num(0.0),
+                doc.resolve((*mat.arr)[2]).as_num(0.0), doc.resolve((*mat.arr)[3]).as_num(1.0),
+                doc.resolve((*mat.arr)[4]).as_num(0.0), doc.resolve((*mat.arr)[5]).as_num(0.0)
+            };
+        }
+    } else if (sh->type == 2 || sh->type == 3) {
+        pdf::PdfObj coords = doc.dict_get_resolved(obj, "Coords");
+        size_t need = (sh->type == 2) ? 4 : 6;
+        if (!coords.is_array() || coords.arr->size() < need) return nullptr;
+        for (size_t i = 0; i < need; ++i) sh->coords[i] = doc.resolve((*coords.arr)[i]).as_num(0.0);
+
+        pdf::PdfObj dom = doc.dict_get_resolved(obj, "Domain");
+        if (dom.is_array() && dom.arr->size() >= 2) {
+            sh->t_domain[0] = doc.resolve((*dom.arr)[0]).as_num(0.0);
+            sh->t_domain[1] = doc.resolve((*dom.arr)[1]).as_num(1.0);
+        }
+        pdf::PdfObj ext = doc.dict_get_resolved(obj, "Extend");
+        if (ext.is_array() && ext.arr->size() >= 2) {
+            sh->extend[0] = doc.resolve((*ext.arr)[0]).as_bool(false);
+            sh->extend[1] = doc.resolve((*ext.arr)[1]).as_bool(false);
+        }
+    } else if (sh->type >= 4 && sh->type <= 7) {
+        if (!obj.is_stream()) return nullptr;
+        sh->bits_per_coord = static_cast<int>(doc.dict_get_resolved(obj, "BitsPerCoordinate").as_int(0));
+        sh->bits_per_comp = static_cast<int>(doc.dict_get_resolved(obj, "BitsPerComponent").as_int(0));
+        sh->bits_per_flag = static_cast<int>(doc.dict_get_resolved(obj, "BitsPerFlag").as_int(0));
+        if (sh->bits_per_coord <= 0 || sh->bits_per_coord > 32 ||
+            sh->bits_per_comp <= 0 || sh->bits_per_comp > 32 ||
+            (sh->type != 5 && (sh->bits_per_flag <= 0 || sh->bits_per_flag > 8))) {
+            return nullptr;
+        }
+        sh->vertices_per_row = static_cast<int>(doc.dict_get_resolved(obj, "VerticesPerRow").as_int(0));
+        pdf::PdfObj dec_arr = doc.dict_get_resolved(obj, "Decode");
+        if (!dec_arr.is_array() || dec_arr.arr->size() < 6) return nullptr;
+        for (const auto& el : *dec_arr.arr) sh->decode.push_back(doc.resolve(el).as_num(0.0));
+        auto decoded = doc.decode_stream(*obj.stream, false, 256ULL * 1024 * 1024);
+        if (!decoded.ok) return nullptr;
+        sh->stream_data = std::move(decoded.data);
+    }
+
+    return sh;
+}
+
+void render_shading(const Shading& sh, const Mat& ctm, float alpha,
+                    comp::BlendMode bm, comp::Surface& surf,
+                    const comp::ClipState& clip, const comp::SoftMask* smask,
+                    const raster::CoverageMask* mask_override) {
+    if (clip.empty || alpha <= 0.0f) return;
+
+    Rect bounds = clip.bbox;
+    if (mask_override) {
+        bounds = bounds.intersect({static_cast<double>(mask_override->x0), static_cast<double>(mask_override->y0),
+                                   static_cast<double>(mask_override->x1), static_cast<double>(mask_override->y1)});
+    }
+    if (sh.has_bbox) {
+        bounds = bounds.intersect(ctm.map_rect(sh.bbox));
+    }
+    int x0 = std::clamp(static_cast<int>(std::floor(bounds.x0)), 0, surf.width);
+    int y0 = std::clamp(static_cast<int>(std::floor(bounds.y0)), 0, surf.height);
+    int x1 = std::clamp(static_cast<int>(std::ceil(bounds.x1)), 0, surf.width);
+    int y1 = std::clamp(static_cast<int>(std::ceil(bounds.y1)), 0, surf.height);
+    if (x0 >= x1 || y0 >= y1) return;
+
+    const float* clip_m = (clip.has_mask && clip.mask) ? clip.mask->data() : nullptr;
+    const float* sm_m = (smask && smask->width == surf.width && smask->height == surf.height)
+                        ? smask->alpha.data() : nullptr;
+
+    // Paint background if specified (and not inside `sh` operator? Note: ISO 32000 says Background is only
+    // painted when shading is used as a Pattern, not by `sh` — mask_override != nullptr indicates Pattern!)
+    if (sh.has_background && mask_override) {
+        comp::composite_solid(surf, *mask_override, {sh.background.r, sh.background.g, sh.background.b, alpha}, bm, clip, smask);
+    }
+
+    // Parallel per-pixel shadings (Types 1, 2, 3)
+    if (sh.type == 1 || sh.type == 2 || sh.type == 3) {
+        Mat inv_ctm;
+        if (!ctm.invert(inv_ctm)) return;
+        Mat inv_fn_mat = Mat::identity();
+        if (sh.type == 1) {
+            if (!sh.fn_matrix.invert(inv_fn_mat)) return;
+        }
+        Mat dev_to_fn = inv_ctm.concat(inv_fn_mat);
+
+        // Fast columnar batch path for Type 1 Function-based shading (oraculo, firmamento, enigma, fractal!)
+        if (sh.type == 1 && !sh.fns.empty()) {
+            int bh = y1 - y0;
+            int bw = x1 - x0;
+            // Use larger strips for straight-line U32 spans (amortize L3 bytecode traffic), smaller strips for branched fractals (load balance)
+            bool big_u32 = (!sh.fns[0]->u32_spans.empty());
+            int rows_per_task = big_u32 ? std::max(1, std::min(16, (bh + 15) / 16))
+                                        : ((bw >= 512 && bh >= 64) ? 2 : std::max(1, 512 / std::max(1, bw)));
+            size_t num_tasks = static_cast<size_t>((bh + rows_per_task - 1) / rows_per_task);
+            // Two-step exact inverse: dev -> user (inv_ctm) -> fn domain (inv_fn_mat) preserves full f64 precision!
+            double fn_det = sh.fn_matrix.a * sh.fn_matrix.d - sh.fn_matrix.b * sh.fn_matrix.c;
+            double inv_fdet = (std::abs(fn_det) > 1e-30) ? (1.0 / fn_det) : 0.0;
+            double fm_ia = sh.fn_matrix.d * inv_fdet;
+            double fm_ib = -sh.fn_matrix.b * inv_fdet;
+            double fm_ic = -sh.fn_matrix.c * inv_fdet;
+            double fm_id = sh.fn_matrix.a * inv_fdet;
+            double fm_e = sh.fn_matrix.e, fm_f = sh.fn_matrix.f;
+
+            ThreadPool::global().parallel_for(num_tasks, [&](size_t tidx) {
+                int ry0 = y0 + static_cast<int>(tidx) * rows_per_task;
+                int ry1 = std::min(y1, ry0 + rows_per_task);
+                int max_px = (ry1 - ry0) * bw;
+                std::vector<double> xs; xs.reserve(static_cast<size_t>(max_px));
+                std::vector<double> ys; ys.reserve(static_cast<size_t>(max_px));
+                std::vector<size_t> idxs; idxs.reserve(static_cast<size_t>(max_px));
+                std::vector<float> covs; covs.reserve(static_cast<size_t>(max_px));
+
+                for (int y = ry0; y < ry1; ++y) {
+                    double py = static_cast<double>(y) + 0.5;
+                    size_t row_off = static_cast<size_t>(y) * surf.width;
+                    for (int x = x0; x < x1; ++x) {
+                        float cov = 1.0f;
+                        if (mask_override) {
+                            cov = mask_override->cov[static_cast<size_t>(y - mask_override->y0) * mask_override->width() + (x - mask_override->x0)];
+                            if (cov <= 0.0f) continue;
+                        }
+                        size_t idx = row_off + x;
+                        if (clip_m) { cov *= clip_m[idx]; if (cov <= 0.0f) continue; }
+                        if (sm_m) { cov *= sm_m[idx]; if (cov <= 0.0f) continue; }
+                        Vec2 up = inv_ctm.apply(static_cast<double>(x) + 0.5, py);
+                        double dx = up.x - fm_e, dy = up.y - fm_f;
+                        Vec2 u{fm_ia * dx + fm_ic * dy, fm_ib * dx + fm_id * dy};
+                        if (u.x < sh.domain[0] || u.x > sh.domain[1] ||
+                            u.y < sh.domain[2] || u.y > sh.domain[3]) continue;
+                        xs.push_back(u.x);
+                        ys.push_back(u.y);
+                        idxs.push_back(idx);
+                        covs.push_back(cov);
+                    }
+                }
+                int cnt = static_cast<int>(xs.size());
+                if (cnt == 0) return;
+
+                const bool fast_rgb_opaque = (sh.cs->kind == color::ColorSpace::Kind::DeviceRGB &&
+                                              bm == comp::BlendMode::Normal && alpha >= 0.9999f);
+                if (sh.fns.size() == 1) {
+                    int nout = sh.fns[0]->n;
+                    if (nout <= 0 || nout > 16) return;
+                    std::vector<double> out_buf(static_cast<size_t>(cnt) * static_cast<size_t>(nout));
+                    sh.fns[0]->eval_batch_2d(xs.data(), ys.data(), cnt, out_buf.data());
+                    for (int k = 0; k < cnt; ++k) {
+                        const double* comps = out_buf.data() + static_cast<size_t>(k) * static_cast<size_t>(nout);
+                        float r, g, b;
+                        if (fast_rgb_opaque && nout >= 3) {
+                            r = clamp01(static_cast<float>(comps[0]));
+                            g = clamp01(static_cast<float>(comps[1]));
+                            b = clamp01(static_cast<float>(comps[2]));
+                            float c = covs[k];
+                            if (c >= 0.9999f) {
+                                surf.pixels[idxs[k]] = {r, g, b, 1.0f};
+                            } else {
+                                surf.pixels[idxs[k]] = comp::blend_pixel(surf.pixels[idxs[k]], {r, g, b, 1.0f}, c, bm);
+                            }
+                        } else {
+                            double cpad[16]{};
+                            for (int j = 0; j < nout; ++j) cpad[j] = comps[j];
+                            sh.cs->to_rgb(cpad, r, g, b);
+                            surf.pixels[idxs[k]] = comp::blend_pixel(surf.pixels[idxs[k]], {r, g, b, alpha}, covs[k], bm);
+                        }
+                    }
+                } else {
+                    size_t nfns = std::min<size_t>(sh.fns.size(), 16);
+                    std::vector<double> out_buf(static_cast<size_t>(cnt) * 16, 0.0);
+                    for (size_t fi = 0; fi < nfns; ++fi) {
+                        int fn_n = sh.fns[fi]->n;
+                        if (fn_n <= 0 || fn_n > 16) continue;
+                        std::vector<double> tmp(static_cast<size_t>(cnt) * static_cast<size_t>(fn_n), 0.0);
+                        sh.fns[fi]->eval_batch_2d(xs.data(), ys.data(), cnt, tmp.data());
+                        for (int k = 0; k < cnt; ++k) {
+                            out_buf[static_cast<size_t>(k) * 16 + fi] = tmp[static_cast<size_t>(k) * static_cast<size_t>(fn_n)];
+                        }
+                    }
+                    for (int k = 0; k < cnt; ++k) {
+                        float r, g, b;
+                        sh.cs->to_rgb(out_buf.data() + static_cast<size_t>(k) * 16, r, g, b);
+                        surf.pixels[idxs[k]] = comp::blend_pixel(surf.pixels[idxs[k]], {r, g, b, alpha}, covs[k], bm);
+                    }
+                }
+            });
+            return;
+        }
+
+        int bh = y1 - y0;
+        ThreadPool::global().parallel_for(static_cast<size_t>(bh), [&](size_t row_idx) {
+            int y = y0 + static_cast<int>(row_idx);
+            double py = static_cast<double>(y) + 0.5;
+            size_t row_off = static_cast<size_t>(y) * surf.width;
+
+            for (int x = x0; x < x1; ++x) {
+                float cov = 1.0f;
+                if (mask_override) {
+                    cov = mask_override->cov[static_cast<size_t>(y - mask_override->y0) * mask_override->width() + (x - mask_override->x0)];
+                    if (cov <= 0.0f) continue;
+                }
+                size_t idx = row_off + x;
+                if (clip_m) { cov *= clip_m[idx]; if (cov <= 0.0f) continue; }
+                if (sm_m) { cov *= sm_m[idx]; if (cov <= 0.0f) continue; }
+
+                double px = static_cast<double>(x) + 0.5;
+
+                if (sh.type == 1) {
+                    Vec2 u = dev_to_fn.apply(px, py);
+                    if (u.x < sh.domain[0] || u.x > sh.domain[1] ||
+                        u.y < sh.domain[2] || u.y > sh.domain[3]) continue;
+                    double in[2] = {u.x, u.y};
+                    float r, g, b;
+                    eval_shading_color(sh, in, 2, r, g, b);
+                    surf.pixels[idx] = comp::blend_pixel(surf.pixels[idx], {r, g, b, alpha}, cov, bm);
+                } else if (sh.type == 2) {
+                    Vec2 p = inv_ctm.apply(px, py);
+                    double dx = sh.coords[2] - sh.coords[0];
+                    double dy = sh.coords[3] - sh.coords[1];
+                    double d2 = dx * dx + dy * dy;
+                    if (d2 <= 1e-18) continue;
+                    double s = ((p.x - sh.coords[0]) * dx + (p.y - sh.coords[1]) * dy) / d2;
+                    if (s < 0.0) {
+                        if (!sh.extend[0]) continue;
+                        s = 0.0;
+                    } else if (s > 1.0) {
+                        if (!sh.extend[1]) continue;
+                        s = 1.0;
+                    }
+                    double t = sh.t_domain[0] + s * (sh.t_domain[1] - sh.t_domain[0]);
+                    float r, g, b;
+                    eval_shading_color(sh, &t, 1, r, g, b);
+                    surf.pixels[idx] = comp::blend_pixel(surf.pixels[idx], {r, g, b, alpha}, cov, bm);
+                } else if (sh.type == 3) {
+                    Vec2 p = inv_ctm.apply(px, py);
+                    double cx0 = sh.coords[0], cy0 = sh.coords[1], r0 = sh.coords[2];
+                    double cx1 = sh.coords[3], cy1 = sh.coords[4], r1 = sh.coords[5];
+                    double dcx = cx1 - cx0, dcy = cy1 - cy0, dr = r1 - r0;
+                    double px0 = p.x - cx0, py0 = p.y - cy0;
+                    double A = dcx * dcx + dcy * dcy - dr * dr;
+                    double B = -2.0 * (px0 * dcx + py0 * dcy + r0 * dr);
+                    double C = px0 * px0 + py0 * py0 - r0 * r0;
+
+                    double s_val = -1.0;
+                    bool found = false;
+                    auto accept = [&](double s) -> bool {
+                        double rad = r0 + s * dr;
+                        if (rad < 0.0) return false;
+                        if (s < 0.0 && !sh.extend[0]) return false;
+                        if (s > 1.0 && !sh.extend[1]) return false;
+                        return true;
+                    };
+
+                    if (std::abs(A) < 1e-12) {
+                        if (std::abs(B) > 1e-12) {
+                            double s = -C / B;
+                            if (accept(s)) { s_val = s; found = true; }
+                        }
+                    } else {
+                        double disc = B * B - 4.0 * A * C;
+                        if (disc >= 0.0) {
+                            double sq = std::sqrt(disc);
+                            double s1 = (-B + sq) / (2.0 * A);
+                            double s2 = (-B - sq) / (2.0 * A);
+                            if (s1 < s2) std::swap(s1, s2);
+                            // Larger s is painted on top
+                            if (accept(s1)) { s_val = s1; found = true; }
+                            else if (accept(s2)) { s_val = s2; found = true; }
+                        }
+                    }
+                    if (!found) continue;
+                    double s_clamped = clamp01d(s_val);
+                    double t = sh.t_domain[0] + s_clamped * (sh.t_domain[1] - sh.t_domain[0]);
+                    float r, g, b;
+                    eval_shading_color(sh, &t, 1, r, g, b);
+                    surf.pixels[idx] = comp::blend_pixel(surf.pixels[idx], {r, g, b, alpha}, cov, bm);
+                }
+            }
+        });
+        return;
+    }
+
+    // Mesh shadings (Types 4, 5, 6, 7)
+    int nc = !sh.fns.empty() ? 1 : sh.cs->n_comps;
+    BitReader br{sh.stream_data.data(), sh.stream_data.size(), 0};
+
+    if (sh.type == 4) {
+        MeshVertex v[3];
+        int count = 0;
+        while (br.has_bits(static_cast<size_t>(sh.bits_per_flag))) {
+            uint32_t flag = br.read(sh.bits_per_flag);
+            MeshVertex nv;
+            if (!read_vertex(br, sh, nc, nv)) break;
+            if (flag == 0) {
+                v[0] = nv;
+                if (!br.has_bits(static_cast<size_t>(sh.bits_per_flag))) break;
+                (void)br.read(sh.bits_per_flag);
+                if (!read_vertex(br, sh, nc, v[1])) break;
+                if (!br.has_bits(static_cast<size_t>(sh.bits_per_flag))) break;
+                (void)br.read(sh.bits_per_flag);
+                if (!read_vertex(br, sh, nc, v[2])) break;
+                count = 3;
+            } else if (flag == 1 && count >= 3) {
+                v[0] = v[1];
+                v[1] = v[2];
+                v[2] = nv;
+            } else if (flag == 2 && count >= 3) {
+                v[1] = v[2];
+                v[2] = nv;
+            } else {
+                break;
+            }
+            if (count >= 3) {
+                raster_gouraud_triangle(sh, v[0], v[1], v[2], ctm, alpha, bm, surf, clip, smask, mask_override, x0, y0, x1, y1);
+            }
+        }
+    } else if (sh.type == 5) {
+        int vpr = sh.vertices_per_row;
+        if (vpr < 2) return;
+        size_t vbits = static_cast<size_t>(2 * sh.bits_per_coord + nc * sh.bits_per_comp);
+        size_t row_bits = static_cast<size_t>(vpr) * vbits;
+        if (row_bits == 0) return;
+        size_t num_rows = (sh.stream_data.size() * 8ULL) / row_bits;
+        if (num_rows < 2) return;
+
+        // Fast parallel banded path for DeviceRGB + no-function Type 5 meshes (e.g. malla 3000x3000!)
+        // Zero global vertex buffer (O(vpr) per thread!), exact painter's order within each output band!
+        const bool fast_rgb = (sh.fns.empty() && sh.cs->kind == color::ColorSpace::Kind::DeviceRGB && nc == 3);
+        const bool fast_16_8 = (fast_rgb && sh.bits_per_coord == 16 && sh.bits_per_comp == 8);
+
+        if (fast_rgb && num_rows * static_cast<size_t>(vpr) >= 16384) {
+            const double x_min = sh.decode[0], x_span = (sh.decode[1] - sh.decode[0]) /
+                ((sh.bits_per_coord >= 32) ? 4294967295.0 : static_cast<double>((1ULL << sh.bits_per_coord) - 1ULL));
+            const double y_min = sh.decode[2], y_span = (sh.decode[3] - sh.decode[2]) /
+                ((sh.bits_per_coord >= 32) ? 4294967295.0 : static_cast<double>((1ULL << sh.bits_per_coord) - 1ULL));
+            double c_min[3]{0, 0, 0}, c_span[3]{1, 1, 1};
+            double c_denom = (sh.bits_per_comp >= 32) ? 4294967295.0 : static_cast<double>((1ULL << sh.bits_per_comp) - 1ULL);
+            for (int k = 0; k < 3; ++k) {
+                if (static_cast<size_t>(4 + 2 * k + 1) < sh.decode.size()) {
+                    c_min[k] = sh.decode[4 + 2 * k];
+                    c_span[k] = (sh.decode[4 + 2 * k + 1] - c_min[k]) / c_denom;
+                } else {
+                    c_span[k] = 1.0 / c_denom;
+                }
+            }
+            const float ca = static_cast<float>(ctm.a), cb = static_cast<float>(ctm.b);
+            const float cc = static_cast<float>(ctm.c), cd = static_cast<float>(ctm.d);
+            const float ce = static_cast<float>(ctm.e), cf = static_cast<float>(ctm.f);
+            const float fx_min = static_cast<float>(x_min), fx_span = static_cast<float>(x_span);
+            const float fy_min = static_cast<float>(y_min), fy_span = static_cast<float>(y_span);
+            const float fc0_min = static_cast<float>(c_min[0]), fc0_span = static_cast<float>(c_span[0]);
+            const float fc1_min = static_cast<float>(c_min[1]), fc1_span = static_cast<float>(c_span[1]);
+            const float fc2_min = static_cast<float>(c_min[2]), fc2_span = static_cast<float>(c_span[2]);
+
+            auto decode_row = [&](size_t r, FastDevVtx* dst) {
+                if (fast_16_8) {
+                    const uint8_t* p = sh.stream_data.data() + r * static_cast<size_t>(vpr) * 7ULL;
+                    for (int i = 0; i < vpr; ++i) {
+                        uint16_t rx = static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+                        uint16_t ry = static_cast<uint16_t>((static_cast<uint16_t>(p[2]) << 8) | p[3]);
+                        float ux = fx_min + static_cast<float>(rx) * fx_span;
+                        float uy = fy_min + static_cast<float>(ry) * fy_span;
+                        dst[i] = {
+                            ca * ux + cc * uy + ce,
+                            cb * ux + cd * uy + cf,
+                            fc0_min + static_cast<float>(p[4]) * fc0_span,
+                            fc1_min + static_cast<float>(p[5]) * fc1_span,
+                            fc2_min + static_cast<float>(p[6]) * fc2_span
+                        };
+                        p += 7;
+                    }
+                } else {
+                    BitReader rbr{sh.stream_data.data(), sh.stream_data.size(), r * row_bits};
+                    for (int i = 0; i < vpr; ++i) {
+                        uint32_t rx = rbr.read(sh.bits_per_coord);
+                        uint32_t ry = rbr.read(sh.bits_per_coord);
+                        uint32_t c0 = rbr.read(sh.bits_per_comp);
+                        uint32_t c1 = rbr.read(sh.bits_per_comp);
+                        uint32_t c2 = rbr.read(sh.bits_per_comp);
+                        float ux = fx_min + static_cast<float>(rx) * fx_span;
+                        float uy = fy_min + static_cast<float>(ry) * fy_span;
+                        dst[i] = {
+                            ca * ux + cc * uy + ce,
+                            cb * ux + cd * uy + cf,
+                            fc0_min + static_cast<float>(c0) * fc0_span,
+                            fc1_min + static_cast<float>(c1) * fc1_span,
+                            fc2_min + static_cast<float>(c2) * fc2_span
+                        };
+                    }
+                }
+            };
+
+            // Pass 1: Parallel row y-bounds (only 24 KB for 3000 rows!)
+            std::vector<float> row_ymin(num_rows, 1e30f);
+            std::vector<float> row_ymax(num_rows, -1e30f);
+            ThreadPool::global().parallel_for(num_rows, [&](size_t r) {
+                float ylo = 1e30f, yhi = -1e30f;
+                if (fast_16_8) {
+                    const uint8_t* p = sh.stream_data.data() + r * static_cast<size_t>(vpr) * 7ULL;
+                    for (int i = 0; i < vpr; ++i) {
+                        uint16_t rx = static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+                        uint16_t ry = static_cast<uint16_t>((static_cast<uint16_t>(p[2]) << 8) | p[3]);
+                        float ux = fx_min + static_cast<float>(rx) * fx_span;
+                        float uy = fy_min + static_cast<float>(ry) * fy_span;
+                        float dy = cb * ux + cd * uy + cf;
+                        if (dy < ylo) ylo = dy;
+                        if (dy > yhi) yhi = dy;
+                        p += 7;
+                    }
+                } else {
+                    BitReader rbr{sh.stream_data.data(), sh.stream_data.size(), r * row_bits};
+                    for (int i = 0; i < vpr; ++i) {
+                        uint32_t rx = rbr.read(sh.bits_per_coord);
+                        uint32_t ry = rbr.read(sh.bits_per_coord);
+                        rbr.bit_pos += static_cast<size_t>(3 * sh.bits_per_comp);
+                        float ux = fx_min + static_cast<float>(rx) * fx_span;
+                        float uy = fy_min + static_cast<float>(ry) * fy_span;
+                        float dy = cb * ux + cd * uy + cf;
+                        if (dy < ylo) ylo = dy;
+                        if (dy > yhi) yhi = dy;
+                    }
+                }
+                row_ymin[r] = ylo;
+                row_ymax[r] = yhi;
+            });
+
+            // Pass 2: Parallel disjoint horizontal output bands!
+            int bh = y1 - y0;
+            constexpr int BAND_H = 32;
+            size_t nbands = static_cast<size_t>((bh + BAND_H - 1) / BAND_H);
+            ThreadPool::global().parallel_for(nbands, [&](size_t bi) {
+                int by0 = y0 + static_cast<int>(bi) * BAND_H;
+                int by1 = std::min(y1, by0 + BAND_H);
+                float fby0 = static_cast<float>(by0);
+                float fby1 = static_cast<float>(by1);
+
+                std::vector<FastDevVtx> row_a(static_cast<size_t>(vpr));
+                std::vector<FastDevVtx> row_b(static_cast<size_t>(vpr));
+                size_t loaded_prev = SIZE_MAX;
+
+                for (size_t r = 1; r < num_rows; ++r) {
+                    float s_lo = std::min(row_ymin[r - 1], row_ymin[r]);
+                    float s_hi = std::max(row_ymax[r - 1], row_ymax[r]);
+                    if (s_hi < fby0 || s_lo > fby1) continue;
+
+                    if (loaded_prev != r - 1) {
+                        decode_row(r - 1, row_a.data());
+                    }
+                    decode_row(r, row_b.data());
+                    loaded_prev = r;
+
+                    const FastDevVtx* pa = row_a.data();
+                    const FastDevVtx* pb = row_b.data();
+                    for (int i = 0; i + 1 < vpr; ++i) {
+                        raster_tri_rgb_fast(pa[i], pa[i + 1], pb[i], alpha, bm, surf, clip_m, sm_m, mask_override, x0, by0, x1, by1);
+                        raster_tri_rgb_fast(pa[i + 1], pb[i + 1], pb[i], alpha, bm, surf, clip_m, sm_m, mask_override, x0, by0, x1, by1);
+                    }
+                    row_a.swap(row_b);
+                }
+            });
+            return;
+        }
+
+        std::vector<MeshVertex> prev_row, cur_row(static_cast<size_t>(vpr));
+        while (true) {
+            bool ok = true;
+            for (int i = 0; i < vpr; ++i) {
+                if (!read_vertex(br, sh, nc, cur_row[i])) { ok = false; break; }
+            }
+            if (!ok) break;
+            if (!prev_row.empty()) {
+                for (int i = 0; i + 1 < vpr; ++i) {
+                    raster_gouraud_triangle(sh, prev_row[i], prev_row[i + 1], cur_row[i], ctm, alpha, bm, surf, clip, smask, mask_override, x0, y0, x1, y1);
+                    raster_gouraud_triangle(sh, prev_row[i + 1], cur_row[i + 1], cur_row[i], ctm, alpha, bm, surf, clip, smask, mask_override, x0, y0, x1, y1);
+                }
+            }
+            prev_row = cur_row;
+        }
+    } else if (sh.type == 6 || sh.type == 7) {
+        // Coons (Type 6: 12 pts) & Tensor-Product (Type 7: 16 pts)
+        auto read_pt = [&]() -> Vec2 {
+            uint32_t rx = br.read(sh.bits_per_coord);
+            uint32_t ry = br.read(sh.bits_per_coord);
+            return {decode_val(rx, sh.bits_per_coord, sh.decode[0], sh.decode[1]),
+                    decode_val(ry, sh.bits_per_coord, sh.decode[2], sh.decode[3])};
+        };
+        auto read_col = [&](double out_c[16]) {
+            for (int i = 0; i < nc; ++i) {
+                uint32_t rc = br.read(sh.bits_per_comp);
+                double cmin = (static_cast<size_t>(4 + 2 * i + 1) < sh.decode.size()) ? sh.decode[4 + 2 * i] : 0.0;
+                double cmax = (static_cast<size_t>(4 + 2 * i + 1) < sh.decode.size()) ? sh.decode[4 + 2 * i + 1] : 1.0;
+                out_c[i] = decode_val(rc, sh.bits_per_comp, cmin, cmax);
+            }
+        };
+
+        Vec2 prev_p[4][4]{};
+        double prev_c[4][16]{};
+        bool has_prev = false;
+
+        while (br.has_bits(static_cast<size_t>(sh.bits_per_flag))) {
+            uint32_t flag = br.read(sh.bits_per_flag);
+            Vec2 p[4][4]{};
+            double c[4][16]{};
+
+            if (flag == 0) {
+                if (sh.type == 6) {
+                    if (!br.has_bits(static_cast<size_t>(12 * 2 * sh.bits_per_coord + 4 * nc * sh.bits_per_comp))) break;
+                    // Boundary order: p00,p01,p02,p03, p13,p23,p33, p32,p31,p30, p20,p10
+                    p[0][0] = read_pt(); p[0][1] = read_pt(); p[0][2] = read_pt(); p[0][3] = read_pt();
+                    p[1][3] = read_pt(); p[2][3] = read_pt(); p[3][3] = read_pt();
+                    p[3][2] = read_pt(); p[3][1] = read_pt(); p[3][0] = read_pt();
+                    p[2][0] = read_pt(); p[1][0] = read_pt();
+                    // Compute 4 interior Coons points (ISO 32000 §8.7.4.5.7)
+                    auto coons = [&](int i, int j) -> Vec2 {
+                        double u = i / 3.0, v = j / 3.0;
+                        Vec2 s1 = p[0][j] * (1.0 - u) + p[3][j] * u;
+                        Vec2 s2 = p[i][0] * (1.0 - v) + p[i][3] * v;
+                        Vec2 b = (p[0][0] * (1.0 - u) + p[3][0] * u) * (1.0 - v) +
+                                 (p[0][3] * (1.0 - u) + p[3][3] * u) * v;
+                        return s1 + s2 - b;
+                    };
+                    p[1][1] = coons(1, 1); p[1][2] = coons(1, 2);
+                    p[2][1] = coons(2, 1); p[2][2] = coons(2, 2);
+                } else {
+                    if (!br.has_bits(static_cast<size_t>(16 * 2 * sh.bits_per_coord + 4 * nc * sh.bits_per_comp))) break;
+                    p[0][0] = read_pt(); p[0][1] = read_pt(); p[0][2] = read_pt(); p[0][3] = read_pt();
+                    p[1][3] = read_pt(); p[2][3] = read_pt(); p[3][3] = read_pt();
+                    p[3][2] = read_pt(); p[3][1] = read_pt(); p[3][0] = read_pt();
+                    p[2][0] = read_pt(); p[1][0] = read_pt();
+                    p[1][1] = read_pt(); p[1][2] = read_pt(); p[2][2] = read_pt(); p[2][1] = read_pt();
+                }
+                for (int k = 0; k < 4; ++k) read_col(c[k]);
+            } else if (has_prev && flag <= 3) {
+                int npts = (sh.type == 6) ? 8 : 12;
+                if (!br.has_bits(static_cast<size_t>(npts * 2 * sh.bits_per_coord + 2 * nc * sh.bits_per_comp))) break;
+                if (flag == 1) {
+                    p[0][0] = prev_p[0][3]; p[0][1] = prev_p[1][3]; p[0][2] = prev_p[2][3]; p[0][3] = prev_p[3][3];
+                    std::memcpy(c[0], prev_c[1], sizeof(c[0])); std::memcpy(c[1], prev_c[2], sizeof(c[1]));
+                } else if (flag == 2) {
+                    p[0][0] = prev_p[3][3]; p[0][1] = prev_p[3][2]; p[0][2] = prev_p[3][1]; p[0][3] = prev_p[3][0];
+                    std::memcpy(c[0], prev_c[2], sizeof(c[0])); std::memcpy(c[1], prev_c[3], sizeof(c[1]));
+                } else {
+                    p[0][0] = prev_p[3][0]; p[0][1] = prev_p[2][0]; p[0][2] = prev_p[1][0]; p[0][3] = prev_p[0][0];
+                    std::memcpy(c[0], prev_c[3], sizeof(c[0])); std::memcpy(c[1], prev_c[0], sizeof(c[1]));
+                }
+                p[1][3] = read_pt(); p[2][3] = read_pt(); p[3][3] = read_pt();
+                p[3][2] = read_pt(); p[3][1] = read_pt(); p[3][0] = read_pt();
+                p[2][0] = read_pt(); p[1][0] = read_pt();
+                if (sh.type == 6) {
+                    auto coons = [&](int i, int j) -> Vec2 {
+                        double u = i / 3.0, v = j / 3.0;
+                        Vec2 s1 = p[0][j] * (1.0 - u) + p[3][j] * u;
+                        Vec2 s2 = p[i][0] * (1.0 - v) + p[i][3] * v;
+                        Vec2 b = (p[0][0] * (1.0 - u) + p[3][0] * u) * (1.0 - v) +
+                                 (p[0][3] * (1.0 - u) + p[3][3] * u) * v;
+                        return s1 + s2 - b;
+                    };
+                    p[1][1] = coons(1, 1); p[1][2] = coons(1, 2);
+                    p[2][1] = coons(2, 1); p[2][2] = coons(2, 2);
+                } else {
+                    p[1][1] = read_pt(); p[1][2] = read_pt(); p[2][2] = read_pt(); p[2][1] = read_pt();
+                }
+                read_col(c[2]); read_col(c[3]);
+            } else {
+                break;
+            }
+            std::memcpy(prev_p, p, sizeof(p));
+            std::memcpy(prev_c, c, sizeof(c));
+            has_prev = true;
+            raster_tensor_patch(sh, p, c, nc, ctm, alpha, bm, surf, clip, smask, mask_override, x0, y0, x1, y1);
+        }
+    }
+}
+
+} // namespace orwink::shading

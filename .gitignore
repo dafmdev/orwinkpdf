@@ -1,0 +1,10 @@
+.ftlc/
+build/
+build-*/
+*.ppm
+*.prof*
+*.o
+*.obj
+facts.json
+a.out
+.DS_Store
