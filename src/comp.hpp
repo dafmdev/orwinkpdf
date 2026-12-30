@@ -52,19 +52,41 @@ struct ClipState {
 struct Surface {
     int width = 0;
     int height = 0;
-    std::vector<PremulRGBA> pixels;
-    // Separate shape buffer used only inside Knockout groups
+    PixelVec pixels;
+    // Separate shape buffer used inside Knockout & Non-Isolated groups
     std::vector<float> shape;
+    // Separate group-alpha buffer used inside Non-Isolated groups (ISO 32000 §11.4.4)
+    std::vector<float> galpha;
     bool isolated = true;
     bool knockout = false;
     // Initial backdrop snapshot for Non-Isolated groups (for backdrop removal on pop)
-    std::vector<PremulRGBA> init_backdrop;
+    PixelVec init_backdrop;
 
     void init(int w, int h, PremulRGBA fill) {
         width = w;
         height = h;
-        pixels.assign(static_cast<size_t>(w) * static_cast<size_t>(h), fill);
+        size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+        pixels.resize(n);
+        if (fill.r == 0.0f && fill.g == 0.0f && fill.b == 0.0f && fill.a == 0.0f) {
+            if (n >= 262144) {
+                ThreadPool::global().parallel_for(static_cast<size_t>(h), [&](size_t y) {
+                    std::memset(pixels.data() + y * static_cast<size_t>(w), 0, static_cast<size_t>(w) * sizeof(PremulRGBA));
+                });
+            } else if (n > 0) {
+                std::memset(pixels.data(), 0, n * sizeof(PremulRGBA));
+            }
+        } else {
+            if (n >= 262144) {
+                ThreadPool::global().parallel_for(static_cast<size_t>(h), [&](size_t y) {
+                    PremulRGBA* row = pixels.data() + y * static_cast<size_t>(w);
+                    for (int x = 0; x < w; ++x) row[x] = fill;
+                });
+            } else {
+                for (size_t i = 0; i < n; ++i) pixels[i] = fill;
+            }
+        }
         shape.clear();
+        galpha.clear();
         init_backdrop.clear();
     }
 };

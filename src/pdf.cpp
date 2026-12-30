@@ -1,4 +1,5 @@
 #include "pdf.hpp"
+#include "pinflate.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -370,6 +371,26 @@ bool Document::open(const char* path, std::string& err) {
         catalog_ = resolve(*root_ref);
     }
 
+    // If xref offsets were corrupt/shifted so /Root didn't resolve, fall back to full object scan!
+    if (!catalog_.is_dict()) {
+        obj_cache_.clear();
+        repair_scan_xrefs();
+        if (!sec_.encrypted) setup_encryption();
+        const PdfObj* r2 = trailer_.dict_get("Root");
+        if (r2) catalog_ = resolve(*r2);
+        if (!catalog_.is_dict()) {
+            for (size_t num = 0; num < xref_vec_.size(); ++num) {
+                if (xref_vec_[num].type == 1 || xref_vec_[num].type == 2) {
+                    PdfObj o = get_object(static_cast<int>(num), 0);
+                    if (auto* t = o.dict_get("Type"); t && t->is_name() && t->sval == "Catalog") {
+                        catalog_ = std::move(o);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     if (!catalog_.is_dict()) {
         err = "missing or invalid /Root catalog";
         return false;
@@ -475,35 +496,52 @@ bool Document::parse_xref_at(size_t offset, PdfObj& out_trailer, std::unordered_
     if (p.eof()) return false;
 
     PdfObj tr;
+    std::vector<int> deferred_free;
     if (p.pos() + 4 <= sz && std::memcmp(d + p.pos(), "xref", 4) == 0 &&
         (p.pos() + 4 == sz || d[p.pos() + 4] <= ' ')) {
         size_t pos = p.pos() + 4;
-        if (!parse_xref_table(pos, tr)) return false;
+        if (!parse_xref_table(pos, tr, &deferred_free)) return false;
     } else {
         if (!parse_xref_stream(offset, tr)) return false;
     }
 
-    if (out_trailer.is_null() && tr.is_dict()) {
-        out_trailer = tr;
+    if (tr.is_dict()) {
+        if (out_trailer.is_null()) {
+            out_trailer = tr;
+        } else if (out_trailer.is_dict() && out_trailer.dict && tr.dict) {
+            // Backfill essential keys (/Root, /Encrypt, /ID) from /Prev trailers if omitted in incremental updates
+            for (const char* k : {"Root", "Encrypt", "ID"}) {
+                if (!out_trailer.dict_get(k)) {
+                    if (const PdfObj* v = tr.dict_get(k)) {
+                        out_trailer.dict->emplace_back(k, *v);
+                    }
+                }
+            }
+        }
     }
 
-    // Hybrid xref: /XRefStm
+    // Hybrid xref: /XRefStm (ISO 32000-1 §7.5.8.4: takes precedence over free 'f' entries in the same classical table!)
     if (auto* xstm = tr.dict_get("XRefStm"); xstm && xstm->is_int() && xstm->ival >= 0) {
         size_t xoff = static_cast<size_t>(xstm->ival) + pdf_start_;
-        PdfObj dummy;
-        parse_xref_at(xoff, dummy, visited);
+        parse_xref_at(xoff, out_trailer, visited);
+    }
+
+    // Apply classical free ('f') entries now so they mask older /Prev revisions but not this revision's /XRefStm
+    for (int fnum : deferred_free) {
+        XRefEntry e;
+        e.type = 0;
+        xref_insert_if_absent(fnum, e);
     }
 
     // Incremental update chain: /Prev
     if (auto* prev = tr.dict_get("Prev"); prev && prev->is_int() && prev->ival >= 0) {
         size_t poff = static_cast<size_t>(prev->ival) + pdf_start_;
-        PdfObj dummy;
-        parse_xref_at(poff, dummy, visited);
+        parse_xref_at(poff, out_trailer, visited);
     }
     return true;
 }
 
-bool Document::parse_xref_table(size_t& pos, PdfObj& out_trailer) {
+bool Document::parse_xref_table(size_t& pos, PdfObj& out_trailer, std::vector<int>* deferred_free) {
     const uint8_t* d = file_.data();
     size_t sz = file_.size();
     Parser p(d, sz, pos);
@@ -548,9 +586,13 @@ bool Document::parse_xref_table(size_t& pos, PdfObj& out_trailer) {
                 e.field2 = static_cast<uint32_t>(gen_o.ival);
                 xref_insert_if_absent(obj_num, e);
             } else if (flag == "f") {
-                XRefEntry e;
-                e.type = 0;
-                xref_insert_if_absent(obj_num, e);
+                if (deferred_free) {
+                    deferred_free->push_back(obj_num);
+                } else {
+                    XRefEntry e;
+                    e.type = 0;
+                    xref_insert_if_absent(obj_num, e);
+                }
             }
         }
     }
@@ -629,9 +671,23 @@ bool Document::parse_xref_stream(size_t offset, PdfObj& out_trailer) {
 void Document::repair_scan_xrefs() {
     const uint8_t* d = file_.data();
     size_t sz = file_.size();
-    // Bounded scan for "N G obj" and "trailer"
+    // Bounded scan for "N G obj", classical "trailer", PDF 1.5+ /Type /XRef, and /Type /ObjStm!
     size_t scan_lim = std::min<size_t>(sz, 64ULL * 1024 * 1024);
-    int trailer_tries = 0;
+    std::vector<int> found_objstms;
+    auto merge_trailer_dict = [&](const PdfObj& tr) {
+        if (!tr.is_dict() || !tr.dict) return;
+        if (!trailer_.is_dict()) {
+            trailer_ = tr;
+            return;
+        }
+        for (const auto& [k, v] : *tr.dict) {
+            bool replaced = false;
+            for (auto& [ek, ev] : *trailer_.dict) {
+                if (ek == k) { ev = v; replaced = true; break; }
+            }
+            if (!replaced) trailer_.dict->emplace_back(k, v);
+        }
+    };
     for (size_t i = pdf_start_; i + 6 < scan_lim; ++i) {
         if (i == pdf_start_ || d[i - 1] == '\n' || d[i - 1] == '\r' || d[i - 1] == ' ') {
             if (d[i] >= '1' && d[i] <= '9') {
@@ -640,21 +696,59 @@ void Document::repair_scan_xrefs() {
                 if (p.parse_obj(n_o) && n_o.is_int() && n_o.ival > 0 && n_o.ival < 5'000'000 &&
                     p.parse_obj(g_o) && g_o.is_int() && g_o.ival >= 0 && g_o.ival < 65536 &&
                     p.match_keyword("obj")) {
+                    int onum = static_cast<int>(n_o.ival);
                     XRefEntry e;
                     e.type = 1;
                     e.field1 = i;
                     e.field2 = static_cast<uint32_t>(g_o.ival);
-                    xref_set(static_cast<int>(n_o.ival), e);
+                    xref_set(onum, e);
+                    // Peek dict header for /Type /XRef or /Type /ObjStm (PDF 1.5+ recovery!)
+                    p.skip_ws();
+                    if (p.pos() + 1 < sz && d[p.pos()] == '<' && d[p.pos() + 1] == '<') {
+                        PdfObj hdr;
+                        if (p.parse_obj(hdr) && hdr.is_dict()) {
+                            if (const PdfObj* tp = hdr.dict_get("Type"); tp && tp->is_name()) {
+                                if (tp->sval == "XRef") {
+                                    merge_trailer_dict(hdr);
+                                } else if (tp->sval == "ObjStm" && found_objstms.size() < 4096) {
+                                    found_objstms.push_back(onum);
+                                }
+                            }
+                        }
+                    }
                 }
             } else if (d[i] == 't' && i + 8 < scan_lim && std::memcmp(d + i, "trailer", 7) == 0 &&
-                       (d[i + 7] <= ' ' || d[i + 7] == '<') && trailer_tries < 16) {
-                ++trailer_tries;
+                       (d[i + 7] <= ' ' || d[i + 7] == '<')) {
                 Parser p(d, sz, i + 7);
                 p.skip_ws();
                 if (p.pos() + 1 < sz && d[p.pos()] == '<' && d[p.pos() + 1] == '<') {
                     PdfObj tr;
-                    if (p.parse_obj(tr) && tr.is_dict()) trailer_ = std::move(tr);
+                    if (p.parse_obj(tr) && tr.is_dict()) merge_trailer_dict(tr);
                 }
+            }
+        }
+    }
+    // Index compressed objects inside any recovered /ObjStm streams (without overwriting direct type-1 objects)
+    for (int snum : found_objstms) {
+        const XRefEntry* ep = xref_find(snum);
+        if (!ep || ep->type != 1) continue;
+        PdfObj stm_obj = parse_indirect_at(static_cast<size_t>(ep->field1), snum, 0, false);
+        if (!stm_obj.is_stream()) continue;
+        int64_t n = dict_get_resolved(stm_obj, "N").as_int(0);
+        int64_t first = dict_get_resolved(stm_obj, "First").as_int(0);
+        if (n <= 0 || n > 100'000 || first < 0) continue;
+        auto dec = decode_stream(*stm_obj.stream, false, 16ULL * 1024 * 1024);
+        if (!dec.ok || static_cast<size_t>(first) > dec.data.size()) continue;
+        Parser hp(dec.data.data(), static_cast<size_t>(first), 0);
+        for (int64_t idx = 0; idx < n; ++idx) {
+            PdfObj num_o, off_o;
+            if (!hp.parse_obj(num_o) || !num_o.is_int() || !hp.parse_obj(off_o) || !off_o.is_int()) break;
+            if (num_o.ival > 0 && num_o.ival < 5'000'000) {
+                XRefEntry ce;
+                ce.type = 2;
+                ce.field1 = static_cast<uint64_t>(snum);
+                ce.field2 = static_cast<uint32_t>(idx);
+                xref_insert_if_absent(static_cast<int>(num_o.ival), ce);
             }
         }
     }
@@ -783,6 +877,49 @@ bool Document::is_ocg_visible(const PdfObj& oc_obj) {
 
     PdfObj typ = dict_get_resolved(resolved, "Type");
     if (typ.is_name() && typ.sval == "OCMD") {
+        // ISO 32000 §8.11.2.2: Visibility Expression (/VE) takes precedence over /OCGs and /P!
+        if (const PdfObj* ve_raw = resolved.dict_get("VE")) {
+            PdfObj ve = resolve(*ve_raw);
+            if (ve.is_array() && !ve.arr->empty()) {
+                int budget = 16384;
+                std::function<std::optional<bool>(const PdfObj&, int)> eval_ve =
+                    [&](const PdfObj& node, int d) -> std::optional<bool> {
+                    if (d > 32 || --budget <= 0) return std::nullopt;
+                    if (node.is_ref()) {
+                        PdfObj r = resolve(node);
+                        if (r.is_array()) return eval_ve(r, d + 1);
+                        if (r.is_dict()) return !ocg_off_.contains(node.refval.num);
+                        return std::nullopt;
+                    }
+                    if (!node.is_array() || node.arr->empty()) return std::nullopt;
+                    PdfObj op = resolve((*node.arr)[0]);
+                    if (!op.is_name()) return std::nullopt;
+                    if (op.sval == "Not") {
+                        if (node.arr->size() != 2) return std::nullopt;
+                        auto v = eval_ve((*node.arr)[1], d + 1);
+                        return v ? std::optional<bool>(!*v) : std::nullopt;
+                    } else if (op.sval == "And") {
+                        bool res = true;
+                        for (size_t i = 1; i < node.arr->size(); ++i) {
+                            auto v = eval_ve((*node.arr)[i], d + 1);
+                            if (v && !*v) res = false;
+                        }
+                        return res;
+                    } else if (op.sval == "Or") {
+                        bool res = false;
+                        bool any = false;
+                        for (size_t i = 1; i < node.arr->size(); ++i) {
+                            auto v = eval_ve((*node.arr)[i], d + 1);
+                            if (v) { any = true; if (*v) res = true; }
+                        }
+                        return any ? std::optional<bool>(res) : std::nullopt;
+                    }
+                    return std::nullopt;
+                };
+                auto res = eval_ve(ve, 0);
+                if (res.has_value()) return *res;
+            }
+        }
         // Optional Content Membership Dictionary
         PdfObj p_obj = dict_get_resolved(resolved, "P");
         std::string policy = p_obj.is_name() ? p_obj.sval : "AnyOn";
@@ -852,7 +989,7 @@ PdfObj Document::parse_indirect_at(size_t offset, int expected_num, int expected
 
     int obj_num = static_cast<int>(n_o.ival);
     int gen_num = static_cast<int>(g_o.ival);
-    (void)expected_num;
+    if (expected_num > 0 && obj_num != expected_num) return PdfObj::make_null();
     (void)expected_gen;
 
     PdfObj val;
@@ -1138,7 +1275,7 @@ DecodedStream Document::decode_stream(const PdfStream& st, bool stop_at_image_co
 
         bool ok = false;
         if (f == "FlateDecode") {
-            ok = filters::decode_flate(cur, next, max_out);
+            ok = filters::decode_flate_parallel(cur, next, max_out);
             if (ok && pp.predictor > 1) {
                 std::vector<uint8_t> unpred;
                 ok = filters::apply_predictor(next, unpred, pp, max_out);
@@ -1375,6 +1512,7 @@ void Document::build_compact_page_index() {
 
     // Pre-resolve ObjStm file offsets & raw lengths on main thread (fast: only ~1500 streams!)
     struct StmJob {
+        int snum;
         size_t file_off;
         size_t raw_len;
         size_t first;
@@ -1402,7 +1540,7 @@ void Document::build_compact_page_index() {
             else continue;
         } else continue;
         if (stm_obj.dict_get("DecodeParms")) continue;
-        jobs.push_back({stm_obj.stream->file_offset, stm_obj.stream->raw_length, static_cast<size_t>(first), n, is_flate});
+        jobs.push_back({snum, stm_obj.stream->file_offset, stm_obj.stream->raw_length, static_cast<size_t>(first), n, is_flate});
     }
 
     compact_page_idx_.assign(xref_vec_.size(), CompactPageEntry{});
@@ -1427,6 +1565,12 @@ void Document::build_compact_page_index() {
         }
         if (job.first > dsize) return;
 
+        // Fast reject ObjStms that contain zero /Page or /Pages objects (e.g. 1,000,000 /Outlines bookmarks!)
+        {
+            std::string_view body(reinterpret_cast<const char*>(data + job.first), dsize - job.first);
+            if (!body.contains("/Page")) return;
+        }
+
         // Parse (obj_num, rel_off) pairs and scan each object in-place
         size_t hp = 0, hlim = job.first;
         auto read_u = [&](size_t& v) noexcept -> bool {
@@ -1447,6 +1591,8 @@ void Document::build_compact_page_index() {
             size_t onum = 0, rel = 0;
             if (!read_u(onum) || !read_u(rel)) break;
             if (onum == 0 || onum >= compact_page_idx_.size()) continue;
+            // Disjoint ownership check: prevents data races & stale overwrites across incremental ObjStm updates!
+            if (xref_vec_[onum].type != 2 || xref_vec_[onum].field1 != static_cast<uint64_t>(job.snum)) continue;
             size_t abs_off = job.first + rel;
             if (abs_off >= dsize) continue;
             if (parse_page_dict_bytes(data, dsize, abs_off, fn)) {

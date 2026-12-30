@@ -89,6 +89,95 @@ struct FastDevVtx {
     float r, g, b;
 };
 
+// Reverse-order 64-bit-occlusion Gouraud triangle rasterizer (draws each pixel AT MOST ONCE!)
+inline void raster_tri_rgb_occ(const FastDevVtx& v0, const FastDevVtx& v1, const FastDevVtx& v2,
+                               float alpha, comp::BlendMode bm,
+                               comp::Surface& surf, const float* clip_m, const float* sm_m,
+                               const raster::CoverageMask* mask_override,
+                               int x0_lim, int y0_lim, int x1_lim, int y1_lim,
+                               uint64_t* __restrict occ_rows, int occ_stride, int occ_y0, int& rem_px) noexcept {
+    if (rem_px <= 0) return;
+    float min_y = std::min({v0.y, v1.y, v2.y});
+    float max_y = std::max({v0.y, v1.y, v2.y});
+    int by0 = std::max(y0_lim, static_cast<int>(std::ceil(min_y - 0.5001f)));
+    int by1 = std::min(y1_lim, static_cast<int>(std::floor(max_y - 0.4999f)) + 1);
+    if (by0 >= by1) return;
+
+    float min_x = std::min({v0.x, v1.x, v2.x});
+    float max_x = std::max({v0.x, v1.x, v2.x});
+    int bx0 = std::max(x0_lim, static_cast<int>(std::ceil(min_x - 0.5001f)));
+    int bx1 = std::min(x1_lim, static_cast<int>(std::floor(max_x - 0.4999f)) + 1);
+    if (bx0 >= bx1) return;
+
+    // Fast chunk-level occlusion reject: skip triangle in O(1) if all covering 64-px chunks are already full!
+    int c0 = bx0 >> 6;
+    int c1 = (bx1 - 1) >> 6;
+    bool any_open = false;
+    for (int y = by0; y < by1 && !any_open; ++y) {
+        const uint64_t* orow = occ_rows + static_cast<size_t>(y - occ_y0) * occ_stride;
+        for (int c = c0; c <= c1; ++c) {
+            if (orow[c] != ~0ULL) { any_open = true; break; }
+        }
+    }
+    if (!any_open) return;
+
+    float area = (v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y);
+    if (std::abs(area) < 1e-10f) return;
+    float inv_area = 1.0f / area;
+
+    // Incremental edge-function slopes per +1 in x
+    float dw0_dx = (v1.y - v2.y) * inv_area;
+    float dw1_dx = (v2.y - v0.y) * inv_area;
+    const bool fast_opaque = (bm == comp::BlendMode::Normal && alpha >= 0.9999f && !clip_m && !sm_m && !mask_override);
+    const int W = surf.width;
+
+    for (int y = by0; y < by1; ++y) {
+        uint64_t* orow = occ_rows + static_cast<size_t>(y - occ_y0) * occ_stride;
+        // Skip row if all chunks in [c0, c1] are occluded
+        bool row_open = false;
+        for (int c = c0; c <= c1; ++c) {
+            if (orow[c] != ~0ULL) { row_open = true; break; }
+        }
+        if (!row_open) continue;
+
+        float py = static_cast<float>(y) + 0.5f;
+        float px0 = static_cast<float>(bx0) + 0.5f;
+        float w0 = ((v1.x - px0) * (v2.y - py) - (v2.x - px0) * (v1.y - py)) * inv_area;
+        float w1 = ((v2.x - px0) * (v0.y - py) - (v0.x - px0) * (v2.y - py)) * inv_area;
+        size_t row_off = static_cast<size_t>(y) * W;
+
+        for (int x = bx0; x < bx1; ++x, w0 += dw0_dx, w1 += dw1_dx) {
+            uint64_t bit = 1ULL << (x & 63);
+            uint64_t& slot = orow[x >> 6];
+            if (slot & bit) continue;
+            if (w0 < -1e-5f || w1 < -1e-5f) continue;
+            float w2 = 1.0f - w0 - w1;
+            if (w2 < -1e-5f) continue;
+
+            slot |= bit;
+            --rem_px;
+            float r = clamp01(w0 * v0.r + w1 * v1.r + w2 * v2.r);
+            float g = clamp01(w0 * v0.g + w1 * v1.g + w2 * v2.g);
+            float b = clamp01(w0 * v0.b + w1 * v1.b + w2 * v2.b);
+            size_t idx = row_off + x;
+            if (fast_opaque) {
+                surf.pixels[idx] = {r, g, b, 1.0f};
+                continue;
+            }
+            float cov = 1.0f;
+            if (mask_override) {
+                if (x < mask_override->x0 || x >= mask_override->x1 ||
+                    y < mask_override->y0 || y >= mask_override->y1) continue;
+                cov = mask_override->cov[static_cast<size_t>(y - mask_override->y0) * mask_override->width() + (x - mask_override->x0)];
+                if (cov <= 0.0f) continue;
+            }
+            if (clip_m) { cov *= clip_m[idx]; if (cov <= 0.0f) continue; }
+            if (sm_m) { cov *= sm_m[idx]; if (cov <= 0.0f) continue; }
+            surf.pixels[idx] = comp::blend_pixel(surf.pixels[idx], {r, g, b, alpha}, cov, bm);
+        }
+    }
+}
+
 inline void raster_tri_rgb_fast(const FastDevVtx& v0, const FastDevVtx& v1, const FastDevVtx& v2,
                                 float alpha, comp::BlendMode bm,
                                 comp::Surface& surf, const float* clip_m, const float* sm_m,
@@ -427,17 +516,28 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
             double fm_id = sh.fn_matrix.a * inv_fdet;
             double fm_e = sh.fn_matrix.e, fm_f = sh.fn_matrix.f;
 
+            const bool ctm_axis = (ctm.b == 0.0 && ctm.c == 0.0 && ctm.a != 0.0 && ctm.d != 0.0);
+            const bool fn_axis = (sh.fn_matrix.b == 0.0 && sh.fn_matrix.c == 0.0 && sh.fn_matrix.a != 0.0 && sh.fn_matrix.d != 0.0);
+
             ThreadPool::global().parallel_for(num_tasks, [&](size_t tidx) {
                 int ry0 = y0 + static_cast<int>(tidx) * rows_per_task;
                 int ry1 = std::min(y1, ry0 + rows_per_task);
                 int max_px = (ry1 - ry0) * bw;
-                std::vector<double> xs; xs.reserve(static_cast<size_t>(max_px));
-                std::vector<double> ys; ys.reserve(static_cast<size_t>(max_px));
-                std::vector<size_t> idxs; idxs.reserve(static_cast<size_t>(max_px));
-                std::vector<float> covs; covs.reserve(static_cast<size_t>(max_px));
+                thread_local std::vector<double> xs;
+                thread_local std::vector<double> ys;
+                thread_local std::vector<size_t> idxs;
+                thread_local std::vector<float> covs;
+                xs.clear(); ys.clear(); idxs.clear(); covs.clear();
+                if (xs.capacity() < static_cast<size_t>(max_px)) {
+                    xs.reserve(static_cast<size_t>(max_px));
+                    ys.reserve(static_cast<size_t>(max_px));
+                    idxs.reserve(static_cast<size_t>(max_px));
+                    covs.reserve(static_cast<size_t>(max_px));
+                }
 
                 for (int y = ry0; y < ry1; ++y) {
                     double py = static_cast<double>(y) + 0.5;
+                    double up_y_axis = ctm_axis ? ((py - ctm.f) / ctm.d) : 0.0;
                     size_t row_off = static_cast<size_t>(y) * surf.width;
                     for (int x = x0; x < x1; ++x) {
                         float cov = 1.0f;
@@ -448,9 +548,11 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
                         size_t idx = row_off + x;
                         if (clip_m) { cov *= clip_m[idx]; if (cov <= 0.0f) continue; }
                         if (sm_m) { cov *= sm_m[idx]; if (cov <= 0.0f) continue; }
-                        Vec2 up = inv_ctm.apply(static_cast<double>(x) + 0.5, py);
+                        double px = static_cast<double>(x) + 0.5;
+                        Vec2 up = ctm_axis ? Vec2{(px - ctm.e) / ctm.a, up_y_axis} : inv_ctm.apply(px, py);
                         double dx = up.x - fm_e, dy = up.y - fm_f;
-                        Vec2 u{fm_ia * dx + fm_ic * dy, fm_ib * dx + fm_id * dy};
+                        Vec2 u = fn_axis ? Vec2{dx / sh.fn_matrix.a, dy / sh.fn_matrix.d}
+                                         : Vec2{fm_ia * dx + fm_ic * dy, fm_ib * dx + fm_id * dy};
                         if (u.x < sh.domain[0] || u.x > sh.domain[1] ||
                             u.y < sh.domain[2] || u.y > sh.domain[3]) continue;
                         xs.push_back(u.x);
@@ -463,11 +565,13 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
                 if (cnt == 0) return;
 
                 const bool fast_rgb_opaque = (sh.cs->kind == color::ColorSpace::Kind::DeviceRGB &&
-                                              bm == comp::BlendMode::Normal && alpha >= 0.9999f);
+                                              bm == comp::BlendMode::Normal && alpha >= 0.9999f &&
+                                              surf.shape.empty() && surf.galpha.empty());
                 if (sh.fns.size() == 1) {
                     int nout = sh.fns[0]->n;
                     if (nout <= 0 || nout > 16) return;
-                    std::vector<double> out_buf(static_cast<size_t>(cnt) * static_cast<size_t>(nout));
+                    thread_local std::vector<double> out_buf;
+                    out_buf.resize(static_cast<size_t>(cnt) * static_cast<size_t>(nout));
                     sh.fns[0]->eval_batch_2d(xs.data(), ys.data(), cnt, out_buf.data());
                     for (int k = 0; k < cnt; ++k) {
                         const double* comps = out_buf.data() + static_cast<size_t>(k) * static_cast<size_t>(nout);
@@ -609,20 +713,25 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
     BitReader br{sh.stream_data.data(), sh.stream_data.size(), 0};
 
     if (sh.type == 4) {
+        auto read_t4_vtx = [&](uint32_t& flag_out, MeshVertex& vout) -> bool {
+            if (!br.has_bits(static_cast<size_t>(sh.bits_per_flag))) return false;
+            flag_out = br.read(sh.bits_per_flag);
+            if (!read_vertex(br, sh, nc, vout)) return false;
+            // ISO 32000 §8.7.4.5.5: each Type 4 vertex record is padded to a byte boundary!
+            br.bit_pos = (br.bit_pos + 7ULL) & ~7ULL;
+            return true;
+        };
         MeshVertex v[3];
         int count = 0;
         while (br.has_bits(static_cast<size_t>(sh.bits_per_flag))) {
-            uint32_t flag = br.read(sh.bits_per_flag);
+            uint32_t flag = 0;
             MeshVertex nv;
-            if (!read_vertex(br, sh, nc, nv)) break;
+            if (!read_t4_vtx(flag, nv)) break;
             if (flag == 0) {
                 v[0] = nv;
-                if (!br.has_bits(static_cast<size_t>(sh.bits_per_flag))) break;
-                (void)br.read(sh.bits_per_flag);
-                if (!read_vertex(br, sh, nc, v[1])) break;
-                if (!br.has_bits(static_cast<size_t>(sh.bits_per_flag))) break;
-                (void)br.read(sh.bits_per_flag);
-                if (!read_vertex(br, sh, nc, v[2])) break;
+                uint32_t f1 = 0, f2 = 0;
+                if (!read_t4_vtx(f1, v[1])) break;
+                if (!read_t4_vtx(f2, v[2])) break;
                 count = 3;
             } else if (flag == 1 && count >= 3) {
                 v[0] = v[1];
@@ -649,7 +758,8 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
 
         // Fast parallel banded path for DeviceRGB + no-function Type 5 meshes (e.g. malla 3000x3000!)
         // Zero global vertex buffer (O(vpr) per thread!), exact painter's order within each output band!
-        const bool fast_rgb = (sh.fns.empty() && sh.cs->kind == color::ColorSpace::Kind::DeviceRGB && nc == 3);
+        const bool fast_rgb = (sh.fns.empty() && sh.cs->kind == color::ColorSpace::Kind::DeviceRGB &&
+                               nc == 3 && sh.bits_per_coord <= 16);
         const bool fast_16_8 = (fast_rgb && sh.bits_per_coord == 16 && sh.bits_per_comp == 8);
 
         if (fast_rgb && num_rows * static_cast<size_t>(vpr) >= 16384) {
@@ -748,38 +858,108 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
                 row_ymax[r] = yhi;
             });
 
-            // Pass 2: Parallel disjoint horizontal output bands!
+            // Pass 2: Parallel disjoint horizontal output bands with REVERSE-ORDER 64-BIT OCCLUSION!
+            // ISO 32000 §8.7.4.3: a shading is a SINGLE graphic object — overlapping triangles inside the
+            // mesh overwrite each other opaquely, so drawing back-to-front (last triangle first!) with a
+            // per-64px occlusion bitmask writes each pixel AT MOST ONCE and terminates as soon as the band is full!
             int bh = y1 - y0;
             constexpr int BAND_H = 32;
+            const int occ_stride = (surf.width + 63) >> 6;
+            const bool need_band_comp = (bm != comp::BlendMode::Normal || alpha < 0.9999f || sm_m != nullptr ||
+                                         surf.knockout || !surf.shape.empty() || !surf.galpha.empty());
             size_t nbands = static_cast<size_t>((bh + BAND_H - 1) / BAND_H);
             ThreadPool::global().parallel_for(nbands, [&](size_t bi) {
                 int by0 = y0 + static_cast<int>(bi) * BAND_H;
                 int by1 = std::min(y1, by0 + BAND_H);
+                int cur_bh = by1 - by0;
                 float fby0 = static_cast<float>(by0);
                 float fby1 = static_cast<float>(by1);
 
+                std::vector<uint64_t> occ_rows(static_cast<size_t>(cur_bh) * occ_stride, 0ULL);
+                // Pre-mask bits outside [x0, x1) so chunk-full checks trigger cleanly on partial edges
+                for (int ly = 0; ly < cur_bh; ++ly) {
+                    uint64_t* orow = occ_rows.data() + static_cast<size_t>(ly) * occ_stride;
+                    for (int x = 0; x < x0; ++x) orow[x >> 6] |= (1ULL << (x & 63));
+                    for (int x = x1; x < occ_stride * 64; ++x) orow[x >> 6] |= (1ULL << (x & 63));
+                }
+                int rem_px = cur_bh * (x1 - x0);
+
                 std::vector<FastDevVtx> row_a(static_cast<size_t>(vpr));
                 std::vector<FastDevVtx> row_b(static_cast<size_t>(vpr));
-                size_t loaded_prev = SIZE_MAX;
+                size_t loaded_b = SIZE_MAX;
 
-                for (size_t r = 1; r < num_rows; ++r) {
-                    float s_lo = std::min(row_ymin[r - 1], row_ymin[r]);
-                    float s_hi = std::max(row_ymax[r - 1], row_ymax[r]);
-                    if (s_hi < fby0 || s_lo > fby1) continue;
+                if (!need_band_comp) {
+                    for (size_t r = num_rows - 1; r >= 1 && rem_px > 0; --r) {
+                        float s_lo = std::min(row_ymin[r - 1], row_ymin[r]);
+                        float s_hi = std::max(row_ymax[r - 1], row_ymax[r]);
+                        if (s_hi < fby0 || s_lo > fby1) continue;
 
-                    if (loaded_prev != r - 1) {
+                        if (loaded_b != r) decode_row(r, row_b.data());
                         decode_row(r - 1, row_a.data());
-                    }
-                    decode_row(r, row_b.data());
-                    loaded_prev = r;
+                        loaded_b = r - 1;
 
-                    const FastDevVtx* pa = row_a.data();
-                    const FastDevVtx* pb = row_b.data();
-                    for (int i = 0; i + 1 < vpr; ++i) {
-                        raster_tri_rgb_fast(pa[i], pa[i + 1], pb[i], alpha, bm, surf, clip_m, sm_m, mask_override, x0, by0, x1, by1);
-                        raster_tri_rgb_fast(pa[i + 1], pb[i + 1], pb[i], alpha, bm, surf, clip_m, sm_m, mask_override, x0, by0, x1, by1);
+                        const FastDevVtx* pa = row_a.data();
+                        const FastDevVtx* pb = row_b.data();
+                        for (int i = vpr - 2; i >= 0 && rem_px > 0; --i) {
+                            raster_tri_rgb_occ(pa[i + 1], pb[i + 1], pb[i], alpha, bm, surf, clip_m, sm_m, mask_override,
+                                               x0, by0, x1, by1, occ_rows.data(), occ_stride, by0, rem_px);
+                            raster_tri_rgb_occ(pa[i], pa[i + 1], pb[i], alpha, bm, surf, clip_m, sm_m, mask_override,
+                                               x0, by0, x1, by1, occ_rows.data(), occ_stride, by0, rem_px);
+                        }
+                        row_b.swap(row_a);
                     }
-                    row_a.swap(row_b);
+                } else {
+                    comp::Surface band_surf;
+                    band_surf.width = surf.width;
+                    band_surf.height = cur_bh;
+                    band_surf.pixels.assign(static_cast<size_t>(surf.width) * cur_bh, PremulRGBA::clear());
+                    const float y_off = static_cast<float>(by0);
+
+                    for (size_t r = num_rows - 1; r >= 1 && rem_px > 0; --r) {
+                        float s_lo = std::min(row_ymin[r - 1], row_ymin[r]);
+                        float s_hi = std::max(row_ymax[r - 1], row_ymax[r]);
+                        if (s_hi < fby0 || s_lo > fby1) continue;
+
+                        if (loaded_b != r) {
+                            decode_row(r, row_b.data());
+                            for (int i = 0; i < vpr; ++i) row_b[i].y -= y_off;
+                        }
+                        decode_row(r - 1, row_a.data());
+                        for (int i = 0; i < vpr; ++i) row_a[i].y -= y_off;
+                        loaded_b = r - 1;
+
+                        const FastDevVtx* pa = row_a.data();
+                        const FastDevVtx* pb = row_b.data();
+                        for (int i = vpr - 2; i >= 0 && rem_px > 0; --i) {
+                            raster_tri_rgb_occ(pa[i + 1], pb[i + 1], pb[i], 1.0f, comp::BlendMode::Normal, band_surf,
+                                               nullptr, nullptr, nullptr, x0, 0, x1, cur_bh, occ_rows.data(), occ_stride, 0, rem_px);
+                            raster_tri_rgb_occ(pa[i], pa[i + 1], pb[i], 1.0f, comp::BlendMode::Normal, band_surf,
+                                               nullptr, nullptr, nullptr, x0, 0, x1, cur_bh, occ_rows.data(), occ_stride, 0, rem_px);
+                        }
+                        row_b.swap(row_a);
+                    }
+
+                    // Composite finished band ONCE onto surf with BlendMode, alpha, clip, smask, mask_override!
+                    for (int ly = 0; ly < cur_bh; ++ly) {
+                        int y = by0 + ly;
+                        size_t dst_row = static_cast<size_t>(y) * surf.width;
+                        size_t src_row = static_cast<size_t>(ly) * surf.width;
+                        for (int x = x0; x < x1; ++x) {
+                            const PremulRGBA sp = band_surf.pixels[src_row + x];
+                            if (sp.a <= 0.0f) continue;
+                            float cov = 1.0f;
+                            if (mask_override) {
+                                cov = mask_override->cov[static_cast<size_t>(y - mask_override->y0) * mask_override->width() + (x - mask_override->x0)];
+                                if (cov <= 0.0f) continue;
+                            }
+                            size_t idx = dst_row + x;
+                            if (clip_m) { cov *= clip_m[idx]; if (cov <= 0.0f) continue; }
+                            if (sm_m) { cov *= sm_m[idx]; if (cov <= 0.0f) continue; }
+                            float inv_a = 1.0f / sp.a;
+                            RGBA src{clamp01(sp.r * inv_a), clamp01(sp.g * inv_a), clamp01(sp.b * inv_a), clamp01(sp.a * alpha)};
+                            surf.pixels[idx] = comp::blend_pixel(surf.pixels[idx], src, cov, bm);
+                        }
+                    }
                 }
             });
             return;

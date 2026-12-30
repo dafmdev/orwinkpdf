@@ -106,7 +106,16 @@ struct Function {
         XorAndConst,    // dst = (a ^ b) & arg32
         AddAndConst,    // dst = (a + b) & arg32
         XorModConst,    // dst = (a ^ b) % arg32
-        AddModConst     // dst = (a + b) % arg32
+        AddModConst,    // dst = (a + b) % arg32
+        // Fused full Feistel rounds (eliminates 50% of instruction stream & L1 temp write+reload on enigma!)
+        FeistelSqAddAnd,  // dst = ((a*a + imm3) + b) & arg32
+        FeistelSqXorAnd,  // dst = ((a*a + imm3) ^ b) & arg32
+        FeistelSqAddMod,  // dst = ((a*a + imm3) + b) % arg32  (imm2 = Barrett M)
+        FeistelSqXorMod,  // dst = ((a*a + imm3) ^ b) % arg32  (imm2 = Barrett M)
+        FeistelMulAddAnd, // dst = ((a*imm4 + imm3) + b) & arg32
+        FeistelMulXorAnd, // dst = ((a*imm4 + imm3) ^ b) & arg32
+        FeistelMulAddMod, // dst = ((a*imm4 + imm3) + b) % arg32 (imm2 = Barrett M)
+        FeistelMulXorMod  // dst = ((a*imm4 + imm3) ^ b) % arg32 (imm2 = Barrett M)
     };
     struct U32Instr {
         U32Op op = U32Op::Mov;
@@ -116,6 +125,8 @@ struct Function {
         uint16_t b = 0;
         uint32_t arg32 = 0;
         uint32_t imm2 = 0; // magic multiplier for ModConst, or c for MulAddConst
+        uint32_t imm3 = 0; // k for Feistel ops
+        uint32_t imm4 = 0; // c for FeistelMul ops
     };
     struct U32Span {
         std::vector<uint16_t> in_regs;

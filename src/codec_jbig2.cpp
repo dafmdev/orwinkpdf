@@ -46,8 +46,15 @@ struct MqDecoder {
 
     uint8_t cur_byte() const noexcept { return pos < size ? data[pos] : 0xFF; }
     uint8_t next_byte() const noexcept { return (pos + 1) < size ? data[pos + 1] : 0xFF; }
+    size_t overrun = 0;
 
     void byte_in() noexcept {
+        if (pos >= size) {
+            ++overrun;
+            C += 0xFF00;
+            CT = 8;
+            return;
+        }
         if (cur_byte() == 0xFF) {
             uint8_t b1 = next_byte();
             if (b1 > 0x8F) {
@@ -66,6 +73,7 @@ struct MqDecoder {
     }
 
     int decode(uint8_t& cx) noexcept {
+        if (overrun > 64) return 0;
         uint8_t idx = cx >> 1;
         uint8_t mps = cx & 1;
         const MqState& st = MQ_TABLE[idx];

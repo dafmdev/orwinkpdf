@@ -76,8 +76,12 @@ void flatten_quad(Vec2 p0, Vec2 p1, Vec2 p2, double tol2, std::vector<Vec2>& out
 // IT IS EXACT FOR EVERY LINE SEGMENT!
 inline void raster_segment_analytic(double x0, double y0, double x1, double y1,
                                     int bx0, int by0, int bw, int bh,
+                                    bool is_eo,
                                     float* __restrict row_cover,
-                                    float* __restrict row_area) noexcept {
+                                    float* __restrict row_area,
+                                    uint8_t* __restrict row_hits,
+                                    uint8_t* __restrict row_conflict,
+                                    bool& any_conflict) noexcept {
     if (y0 == y1) return;
     double dir = 1.0;
     if (y0 > y1) {
@@ -114,8 +118,23 @@ inline void raster_segment_analytic(double x0, double y0, double x1, double y1,
         if (dy <= 0.0) { cur_y = next_y; continue; }
         double next_x = (next_y == y1) ? x1 : (cur_x + dy * dx_dy);
 
-        float* cov_row = row_cover + static_cast<size_t>(iy - by0) * static_cast<size_t>(bw + 1);
-        float* area_row = row_area + static_cast<size_t>(iy - by0) * static_cast<size_t>(bw + 1);
+        const size_t ridx = static_cast<size_t>(iy - by0);
+        const size_t roff = ridx * static_cast<size_t>(bw + 1);
+        float* cov_row = row_cover + roff;
+        float* area_row = row_area + roff;
+        uint8_t* hit_row = row_hits + roff;
+        const uint8_t sbit = (dir > 0.0) ? 1u : 2u;
+        auto mark_hit = [&](int rx) noexcept {
+            uint8_t prev = hit_row[rx];
+            uint8_t next = static_cast<uint8_t>(prev | sbit);
+            hit_row[rx] = next;
+            if (prev != 0u) {
+                if ((next == 3u) || is_eo || std::abs(cov_row[rx]) > 1.0005f) {
+                    row_conflict[ridx] = 1u;
+                    any_conflict = true;
+                }
+            }
+        };
 
         // Segment piece inside scanline row iy: (cur_x, cur_y) -> (next_x, next_y)
         double sx0 = cur_x, sx1 = next_x;
@@ -124,11 +143,16 @@ inline void raster_segment_analytic(double x0, double y0, double x1, double y1,
         double x_hi = std::max(sx0, sx1);
 
         // If completely left of bx0: contributes full dir*dy to winding entering bx0
+        // (never crosses inside pixel 0, so it cannot cause an intra-pixel conflict!)
         const double d_bx0 = static_cast<double>(bx0);
         const double d_bx1 = static_cast<double>(bx0 + bw);
         if (x_hi <= d_bx0) {
             cov_row[0] += static_cast<float>(dir * dy);
             area_row[0] += static_cast<float>(dir * dy);
+            if (is_eo && dy < 0.9995) {
+                row_conflict[ridx] = 1u;
+                any_conflict = true;
+            }
         } else if (x_lo >= d_bx1) {
             // Completely right of bbox: no effect
         } else {
@@ -140,12 +164,14 @@ inline void raster_segment_analytic(double x0, double y0, double x1, double y1,
                     double ldy = dir * (y_cut - sy0);
                     cov_row[0] += static_cast<float>(ldy);
                     area_row[0] += static_cast<float>(ldy);
+                    if (is_eo && std::abs(ldy) < 0.9995) { row_conflict[ridx] = 1u; any_conflict = true; }
                     sx0 = d_bx0; sy0 = y_cut;
                 } else if (sx1 < d_bx0) {
                     double y_cut = sy0 + (d_bx0 - sx0) * (sy1 - sy0) * inv_dx;
                     double ldy = dir * (sy1 - y_cut);
                     cov_row[0] += static_cast<float>(ldy);
                     area_row[0] += static_cast<float>(ldy);
+                    if (is_eo && std::abs(ldy) < 0.9995) { row_conflict[ridx] = 1u; any_conflict = true; }
                     sx1 = d_bx0; sy1 = y_cut;
                 }
                 if (sx0 > d_bx1) {
@@ -172,6 +198,7 @@ inline void raster_segment_analytic(double x0, double y0, double x1, double y1,
                 double fx_mid = std::clamp(0.5 * (sx0 + sx1) - static_cast<double>(ix0), 0.0, 1.0);
                 cov_row[rx] += static_cast<float>(sdy);
                 area_row[rx] += static_cast<float>(sdy * (1.0 - fx_mid));
+                mark_hit(rx);
             } else {
                 // Multi-cell crossing within one scanline
                 double inv_dx = 1.0 / (sx1 - sx0);
@@ -190,6 +217,7 @@ inline void raster_segment_analytic(double x0, double y0, double x1, double y1,
                         double fx_mid = std::clamp(0.5 * (p_x + q_x) - static_cast<double>(ix), 0.0, 1.0);
                         cov_row[rx] += static_cast<float>(sub_dy);
                         area_row[rx] += static_cast<float>(sub_dy * (1.0 - fx_mid));
+                        mark_hit(rx);
                     }
                     if (last) break;
                     p_x = q_x;
@@ -324,7 +352,11 @@ void rasterize_fill(const Path& path, const Mat& ctm, FillRule rule,
             int32_t dir = 1;
             if (a.y > b.y) { std::swap(a, b); dir = -1; }
             if (b.y <= clip_y0 || a.y >= clip_y1) return;
-            edges.push_back({a.x, a.y, b.y, (b.x - a.x) / (b.y - a.y), dir});
+            double dx_dy = (b.x - a.x) / (b.y - a.y);
+            if (a.y < clip_y0) { a.x += (clip_y0 - a.y) * dx_dy; a.y = clip_y0; }
+            if (b.y > clip_y1) { b.x += (clip_y1 - b.y) * dx_dy; b.y = clip_y1; }
+            if (b.y <= a.y || !std::isfinite(a.x) || !std::isfinite(dx_dy)) return;
+            edges.push_back({a.x, a.y, b.y, dx_dy, dir});
         };
         for (Path::Verb v : path.verbs) {
             switch (v) {
@@ -380,51 +412,162 @@ void rasterize_fill(const Path& path, const Mat& ctm, FillRule rule,
         constexpr int BAND_H = 16;
         int num_bands = (bh + BAND_H - 1) / BAND_H;
         const double d_bx0 = static_cast<double>(bx0);
-        const double d_bx1 = static_cast<double>(bx1);
+        const double d_by0 = static_cast<double>(by0);
+        const float f_bw = static_cast<float>(bw);
 
-        // Pre-bin edge indices into horizontal bands
-        std::vector<std::vector<uint32_t>> band_edges(static_cast<size_t>(num_bands));
-        for (uint32_t ei = 0; ei < static_cast<uint32_t>(edges.size()); ++ei) {
-            const auto& e = edges[ei];
-            int b0 = std::clamp(static_cast<int>(std::floor(e.y0 - clip_y0)) / BAND_H, 0, num_bands - 1);
-            int b1 = std::clamp(static_cast<int>(std::floor(e.y1 - clip_y0)) / BAND_H, 0, num_bands - 1);
-            for (int b = b0; b <= b1; ++b) band_edges[static_cast<size_t>(b)].push_back(ei);
+        // Compact 20-byte float edges (relative to bx0/by0) for 2x cache bandwidth in massive paths (ovillo!)
+        // Gate on bw <= 65535 and float32-safe magnitudes; otherwise fall back to double-precision band scan!
+        bool compact_ok = (bw <= 65535);
+        struct CompactEdge { float rx0, ry0, ry1, dx_dy; int32_t dir; };
+        std::vector<CompactEdge> cedges;
+        if (compact_ok) {
+            cedges.reserve(edges.size());
+            for (const auto& e : edges) {
+                double rx0 = e.x0 - d_bx0;
+                double ry0 = e.y0 - d_by0;
+                double ry1 = e.y1 - d_by0;
+                float fdx = static_cast<float>(e.dx_dy);
+                if (std::abs(rx0) > 1e7 || std::abs(ry1) > 1e7 || !std::isfinite(fdx)) {
+                    compact_ok = false;
+                    break;
+                }
+                cedges.push_back({static_cast<float>(rx0), static_cast<float>(ry0),
+                                  static_cast<float>(ry1), fdx, e.dir});
+            }
+        }
+        if (!compact_ok) {
+            cedges.clear();
+            cedges.shrink_to_fit();
+            std::vector<uint32_t> b_cnt(static_cast<size_t>(num_bands), 0);
+            for (const auto& e : edges) {
+                int b0 = std::clamp(static_cast<int>(std::floor(e.y0 - clip_y0)) / BAND_H, 0, num_bands - 1);
+                int b1 = std::clamp(static_cast<int>(std::floor(e.y1 - clip_y0)) / BAND_H, 0, num_bands - 1);
+                for (int b = b0; b <= b1; ++b) ++b_cnt[static_cast<size_t>(b)];
+            }
+            std::vector<uint32_t> b_off(static_cast<size_t>(num_bands + 1), 0);
+            for (int b = 0; b < num_bands; ++b) b_off[static_cast<size_t>(b + 1)] = b_off[static_cast<size_t>(b)] + b_cnt[static_cast<size_t>(b)];
+            std::vector<uint32_t> b_edges(b_off[static_cast<size_t>(num_bands)]);
+            {
+                std::vector<uint32_t> cur_off = b_off;
+                for (uint32_t ei = 0; ei < static_cast<uint32_t>(edges.size()); ++ei) {
+                    const auto& e = edges[ei];
+                    int b0 = std::clamp(static_cast<int>(std::floor(e.y0 - clip_y0)) / BAND_H, 0, num_bands - 1);
+                    int b1 = std::clamp(static_cast<int>(std::floor(e.y1 - clip_y0)) / BAND_H, 0, num_bands - 1);
+                    for (int b = b0; b <= b1; ++b) b_edges[cur_off[static_cast<size_t>(b)]++] = ei;
+                }
+            }
+            const bool is_nz = (rule == FillRule::NonZero);
+            constexpr float inv_ss = 1.0f / static_cast<float>(SS_Y);
+            ThreadPool::global().parallel_for(static_cast<size_t>(num_bands), [&](size_t bidx) {
+                uint32_t es = b_off[bidx], ee = b_off[bidx + 1];
+                if (es == ee) return;
+                int ry0 = static_cast<int>(bidx) * BAND_H;
+                int ry1 = std::min(bh, ry0 + BAND_H);
+                thread_local std::vector<std::pair<double, int32_t>> xhits;
+                for (int r = ry0; r < ry1; ++r) {
+                    float* dst = out.cov.data() + static_cast<size_t>(r) * static_cast<size_t>(bw);
+                    for (int sy = 0; sy < SS_Y; ++sy) {
+                        double yy = static_cast<double>(by0 + r) + (static_cast<double>(sy) + 0.5) * inv_ss;
+                        xhits.clear();
+                        int32_t w = 0;
+                        for (uint32_t p = es; p < ee; ++p) {
+                            const auto& e = edges[b_edges[p]];
+                            if (yy < e.y0 || yy >= e.y1) continue;
+                            double rx = (e.x0 + (yy - e.y0) * e.dx_dy) - d_bx0;
+                            if (rx <= 0.0) w += e.dir;
+                            else if (rx < static_cast<double>(bw)) xhits.push_back({rx, e.dir});
+                        }
+                        if (xhits.empty()) {
+                            if (is_nz ? (w != 0) : ((w & 1) != 0)) for (int x = 0; x < bw; ++x) dst[x] += inv_ss;
+                            continue;
+                        }
+                        std::sort(xhits.begin(), xhits.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                        double cur_x = 0.0;
+                        for (const auto& h : xhits) {
+                            if (is_nz ? (w != 0) : ((w & 1) != 0)) {
+                                int x0_i = std::clamp(static_cast<int>(std::floor(cur_x)), 0, bw);
+                                int x1_i = std::clamp(static_cast<int>(std::floor(h.first)), 0, bw - 1);
+                                for (int x = x0_i; x <= x1_i; ++x) {
+                                    double ov = std::min<double>(x + 1, h.first) - std::max<double>(x, cur_x);
+                                    if (ov > 0.0) dst[x] += static_cast<float>(ov) * inv_ss;
+                                }
+                            }
+                            w += h.second;
+                            cur_x = h.first;
+                        }
+                        if (is_nz ? (w != 0) : ((w & 1) != 0)) {
+                            int x0_i = std::clamp(static_cast<int>(std::floor(cur_x)), 0, bw);
+                            for (int x = x0_i; x < bw; ++x) {
+                                double ov = static_cast<double>(x + 1) - std::max<double>(x, cur_x);
+                                if (ov > 0.0) dst[x] += static_cast<float>(ov) * inv_ss;
+                            }
+                        }
+                    }
+                }
+            });
+            return;
         }
 
-        // Process 1 sub-scanline at a time inside each band -> O(M_row) RAM & zero division!
+        // Pre-bin edge indices into horizontal bands (flat CSR: zero nested vector overhead!)
+        std::vector<uint32_t> b_cnt(static_cast<size_t>(num_bands), 0);
+        for (const auto& e : cedges) {
+            int b0 = std::clamp(static_cast<int>(std::floor(e.ry0)) / BAND_H, 0, num_bands - 1);
+            int b1 = std::clamp(static_cast<int>(std::floor(e.ry1)) / BAND_H, 0, num_bands - 1);
+            for (int b = b0; b <= b1; ++b) ++b_cnt[static_cast<size_t>(b)];
+        }
+        std::vector<uint32_t> b_off(static_cast<size_t>(num_bands + 1), 0);
+        for (int b = 0; b < num_bands; ++b) b_off[static_cast<size_t>(b + 1)] = b_off[static_cast<size_t>(b)] + b_cnt[static_cast<size_t>(b)];
+        std::vector<uint32_t> b_edges(b_off[static_cast<size_t>(num_bands)]);
+        {
+            std::vector<uint32_t> cur_off = b_off;
+            for (uint32_t ei = 0; ei < static_cast<uint32_t>(cedges.size()); ++ei) {
+                const auto& e = cedges[ei];
+                int b0 = std::clamp(static_cast<int>(std::floor(e.ry0)) / BAND_H, 0, num_bands - 1);
+                int b1 = std::clamp(static_cast<int>(std::floor(e.ry1)) / BAND_H, 0, num_bands - 1);
+                for (int b = b0; b <= b1; ++b) b_edges[cur_off[static_cast<size_t>(b)]++] = ei;
+            }
+        }
+
+        // Direct zero-copy band scan with packed 32-bit (fx_u16 | dir) hits!
         ThreadPool::global().parallel_for(static_cast<size_t>(num_bands), [&](size_t bidx) {
-            const auto& eidxs = band_edges[bidx];
-            if (eidxs.empty()) return;
+            uint32_t es = b_off[bidx], ee = b_off[bidx + 1];
+            if (es == ee) return;
             int ry0 = static_cast<int>(bidx) * BAND_H;
             int ry1 = std::min(bh, ry0 + BAND_H);
             int rows = ry1 - ry0;
 
-            struct SubHit { uint32_t px; float fx; int32_t dir; };
-            struct PixHit { float fx; int32_t dir; };
-            std::vector<SubHit> hits;
-            std::vector<uint32_t> cnt(static_cast<size_t>(bw), 0);
-            std::vector<uint32_t> off(static_cast<size_t>(bw + 1), 0);
-            std::vector<PixHit> buckets;
+            struct SubHit { uint16_t px; uint16_t fx_dir; };
+            thread_local std::vector<SubHit> hits;
+            thread_local std::vector<uint32_t> cnt;
+            thread_local std::vector<uint32_t> off;
+            thread_local std::vector<uint32_t> buckets; // packed: (fx_u16 << 1) | (dir > 0 ? 1 : 0)
+            if (cnt.size() < static_cast<size_t>(bw)) cnt.resize(static_cast<size_t>(bw));
+            if (off.size() < static_cast<size_t>(bw + 1)) off.resize(static_cast<size_t>(bw + 1));
+
             constexpr float inv_ss = 1.0f / static_cast<float>(SS_Y);
             const bool is_nz = (rule == FillRule::NonZero);
+            const CompactEdge* eptr = cedges.data();
+            const uint32_t* bptr = b_edges.data();
 
             for (int r = 0; r < rows; ++r) {
                 float* dst = out.cov.data() + static_cast<size_t>(ry0 + r) * static_cast<size_t>(bw);
                 for (int sy = 0; sy < SS_Y; ++sy) {
-                    double yy = static_cast<double>(by0 + ry0 + r) + (static_cast<double>(sy) + 0.5) * (1.0 / static_cast<double>(SS_Y));
+                    float yy = static_cast<float>(ry0 + r) + (static_cast<float>(sy) + 0.5f) * inv_ss;
                     hits.clear();
                     int32_t w = 0;
-                    for (uint32_t ei : eidxs) {
-                        const auto& e = edges[ei];
-                        if (yy < e.y0 || yy >= e.y1) continue;
-                        double x_cur = e.x0 + (yy - e.y0) * e.dx_dy;
-                        if (x_cur <= d_bx0) {
+                    for (uint32_t p = es; p < ee; ++p) {
+                        const CompactEdge& e = eptr[bptr[p]];
+                        if (yy < e.ry0 || yy >= e.ry1) continue;
+                        float rx = e.rx0 + (yy - e.ry0) * e.dx_dy;
+                        if (rx <= 0.0f) {
                             w += e.dir;
-                        } else if (x_cur < d_bx1) {
-                            double rx = x_cur - d_bx0;
+                        } else if (rx < f_bw) {
                             int px = static_cast<int>(rx);
                             if (px >= bw) px = bw - 1;
-                            hits.push_back({static_cast<uint32_t>(px), static_cast<float>(rx - static_cast<double>(px)), e.dir});
+                            uint32_t fx15 = static_cast<uint32_t>((rx - static_cast<float>(px)) * 32767.0f + 0.5f);
+                            if (fx15 > 32767u) fx15 = 32767u;
+                            uint16_t packed = static_cast<uint16_t>((fx15 << 1) | (e.dir > 0 ? 1u : 0u));
+                            hits.push_back({static_cast<uint16_t>(px), packed});
                         }
                     }
                     if (hits.empty()) {
@@ -439,41 +582,44 @@ void rasterize_fill(const Path& path, const Mat& ctm, FillRule rule,
                     for (int x = 0; x < bw; ++x) { off[x] = sum; sum += cnt[x]; }
                     off[bw] = sum;
                     buckets.resize(sum);
-                    for (const auto& h : hits) {
-                        buckets[off[h.px]++] = {h.fx, h.dir};
-                    }
+                    for (const auto& h : hits) buckets[off[h.px]++] = h.fx_dir;
+
+                    constexpr float inv_32767 = 1.0f / 32767.0f;
                     for (int x = 0; x < bw; ++x) {
                         uint32_t c = cnt[x];
                         if (c == 0) {
                             if (is_nz ? (w != 0) : ((w & 1) != 0)) dst[x] += inv_ss;
                             continue;
                         }
-                        PixHit* b = buckets.data() + (off[x] - c);
+                        uint32_t* b = buckets.data() + (off[x] - c);
                         if (c == 1) {
-                            float fx = b[0].fx;
+                            uint32_t v0 = b[0];
+                            float fx = static_cast<float>(v0 >> 1) * inv_32767;
+                            int32_t d0 = (v0 & 1u) ? 1 : -1;
                             float cov = 0.0f;
                             if (is_nz ? (w != 0) : ((w & 1) != 0)) cov += fx;
-                            w += b[0].dir;
+                            w += d0;
                             if (is_nz ? (w != 0) : ((w & 1) != 0)) cov += (1.0f - fx);
                             dst[x] += cov * inv_ss;
                             continue;
                         }
                         if (c <= 24) {
                             for (uint32_t i = 1; i < c; ++i) {
-                                PixHit key = b[i];
+                                uint32_t key = b[i];
                                 int32_t j = static_cast<int32_t>(i) - 1;
-                                while (j >= 0 && b[j].fx > key.fx) { b[j + 1] = b[j]; --j; }
+                                while (j >= 0 && b[j] > key) { b[j + 1] = b[j]; --j; }
                                 b[j + 1] = key;
                             }
                         } else {
-                            std::sort(b, b + c, [](const PixHit& a, const PixHit& b2) { return a.fx < b2.fx; });
+                            std::sort(b, b + c);
                         }
                         float prev_x = 0.0f;
                         float cov = 0.0f;
                         for (uint32_t i = 0; i < c; ++i) {
-                            float fx = b[i].fx;
+                            uint32_t vi = b[i];
+                            float fx = static_cast<float>(vi >> 1) * inv_32767;
                             if (is_nz ? (w != 0) : ((w & 1) != 0)) cov += (fx - prev_x);
-                            w += b[i].dir;
+                            w += (vi & 1u) ? 1 : -1;
                             prev_x = fx;
                         }
                         if (is_nz ? (w != 0) : ((w & 1) != 0)) cov += (1.0f - prev_x);
@@ -490,14 +636,31 @@ void rasterize_fill(const Path& path, const Mat& ctm, FillRule rule,
     // Thread-local scratch avoids repeated kernel mmap/munmap page faults on large bounding boxes (e.g. guiones!)
     thread_local std::vector<float> tl_cover;
     thread_local std::vector<float> tl_area;
+    thread_local std::vector<uint8_t> tl_sign;
+    thread_local std::vector<uint8_t> tl_row_conflict;
     if (tl_cover.size() < grid_size) {
         tl_cover.resize(grid_size);
         tl_area.resize(grid_size);
+        tl_sign.resize(grid_size);
+    }
+    if (tl_row_conflict.size() < static_cast<size_t>(bh)) {
+        tl_row_conflict.resize(static_cast<size_t>(bh));
     }
     std::memset(tl_cover.data(), 0, grid_size * sizeof(float));
     std::memset(tl_area.data(), 0, grid_size * sizeof(float));
+    std::memset(tl_sign.data(), 0, grid_size * sizeof(uint8_t));
+    std::memset(tl_row_conflict.data(), 0, static_cast<size_t>(bh) * sizeof(uint8_t));
     float* cover_ptr = tl_cover.data();
     float* area_ptr = tl_area.data();
+    uint8_t* sign_ptr = tl_sign.data();
+    uint8_t* row_conflict_ptr = tl_row_conflict.data();
+    bool any_conflict = false;
+
+    struct ReplayEdge { double x0, y0, y1, dx_dy; int32_t dir; };
+    thread_local std::vector<ReplayEdge> tl_edges;
+    tl_edges.clear();
+    const double clip_y0 = static_cast<double>(by0);
+    const double clip_y1 = static_cast<double>(by1);
 
     std::vector<Vec2> flat_pts;
     flat_pts.reserve(64);
@@ -508,9 +671,21 @@ void rasterize_fill(const Path& path, const Mat& ctm, FillRule rule,
     bool has_cur = false;
     size_t pi = 0;
 
+    const bool is_eo = (rule == FillRule::EvenOdd);
     auto emit_edge = [&](Vec2 a, Vec2 b) {
         if (a.y == b.y) return;
-        raster_segment_analytic(a.x, a.y, b.x, b.y, bx0, by0, bw, bh, cover_ptr, area_ptr);
+        raster_segment_analytic(a.x, a.y, b.x, b.y, bx0, by0, bw, bh, is_eo, cover_ptr, area_ptr,
+                                sign_ptr, row_conflict_ptr, any_conflict);
+        int32_t dir = 1;
+        if (a.y > b.y) { std::swap(a, b); dir = -1; }
+        if (b.y > clip_y0 && a.y < clip_y1) {
+            double dx_dy = (b.x - a.x) / (b.y - a.y);
+            if (a.y < clip_y0) { a.x += (clip_y0 - a.y) * dx_dy; a.y = clip_y0; }
+            if (b.y > clip_y1) { b.x += (clip_y1 - b.y) * dx_dy; b.y = clip_y1; }
+            if (b.y > a.y && std::isfinite(a.x) && std::isfinite(dx_dy)) {
+                tl_edges.push_back({a.x, a.y, b.y, dx_dy, dir});
+            }
+        }
     };
 
     for (Path::Verb v : path.verbs) {
@@ -570,7 +745,9 @@ void rasterize_fill(const Path& path, const Mat& ctm, FillRule rule,
     out.x0 = bx0; out.y0 = by0; out.x1 = bx1; out.y1 = by1;
     out.cov.resize(static_cast<size_t>(bw) * static_cast<size_t>(bh));
 
-    for (int y = 0; y < bh; ++y) {
+    auto prefix_row = [&](size_t y_idx) {
+        int y = static_cast<int>(y_idx);
+        if (any_conflict && row_conflict_ptr[y]) return;
         const float* cr = cover_ptr + static_cast<size_t>(y) * grid_stride;
         const float* ar = area_ptr + static_cast<size_t>(y) * grid_stride;
         float* dst = out.cov.data() + static_cast<size_t>(y) * static_cast<size_t>(bw);
@@ -591,6 +768,151 @@ void rasterize_fill(const Path& path, const Mat& ctm, FillRule rule,
                 if (m > 1.0f) m = 2.0f - m;
                 dst[x] = m;
             }
+        }
+    };
+    if (bh >= 128 && static_cast<int64_t>(bw) * bh >= 65536) {
+        ThreadPool::global().parallel_for(static_cast<size_t>(bh), prefix_row);
+    } else {
+        for (int y = 0; y < bh; ++y) prefix_row(static_cast<size_t>(y));
+    }
+
+    // Selective exact continuous-X winding replay ONLY on rows where >=2 edges collided in a cell!
+    // Parallelized for large bboxes (e.g. 4K zoom!) with zero cost on clean rows.
+    if (any_conflict && !tl_edges.empty()) {
+        constexpr int SS_Y = 4;
+        constexpr float inv_ss = 1.0f / static_cast<float>(SS_Y);
+        const bool is_nz = (rule == FillRule::NonZero);
+        const double d_bx0 = static_cast<double>(bx0);
+        const double d_bx1 = static_cast<double>(bx1);
+
+        // Bin edges to conflicted rows only via zero-alloc flat CSR!
+        thread_local std::vector<int> tl_crows;
+        thread_local std::vector<uint32_t> tl_rcnt;
+        thread_local std::vector<uint32_t> tl_roff;
+        thread_local std::vector<uint32_t> tl_rcur;
+        thread_local std::vector<uint32_t> tl_redges;
+        tl_crows.clear();
+        for (int y = 0; y < bh; ++y) if (row_conflict_ptr[y]) tl_crows.push_back(y);
+
+        tl_rcnt.assign(static_cast<size_t>(bh), 0);
+        for (uint32_t ei = 0; ei < static_cast<uint32_t>(tl_edges.size()); ++ei) {
+            const auto& e = tl_edges[ei];
+            int r0 = std::clamp(static_cast<int>(std::floor(e.y0 - clip_y0)), 0, bh - 1);
+            int r1 = std::clamp(static_cast<int>(std::floor(e.y1 - clip_y0)), 0, bh - 1);
+            for (int r = r0; r <= r1; ++r) {
+                if (row_conflict_ptr[r]) ++tl_rcnt[static_cast<size_t>(r)];
+            }
+        }
+        tl_roff.resize(static_cast<size_t>(bh + 1));
+        uint32_t tot_re = 0;
+        for (int y = 0; y < bh; ++y) { tl_roff[static_cast<size_t>(y)] = tot_re; tot_re += tl_rcnt[static_cast<size_t>(y)]; }
+        tl_roff[static_cast<size_t>(bh)] = tot_re;
+        tl_redges.resize(tot_re);
+        tl_rcur.assign(tl_roff.begin(), tl_roff.end());
+        for (uint32_t ei = 0; ei < static_cast<uint32_t>(tl_edges.size()); ++ei) {
+            const auto& e = tl_edges[ei];
+            int r0 = std::clamp(static_cast<int>(std::floor(e.y0 - clip_y0)), 0, bh - 1);
+            int r1 = std::clamp(static_cast<int>(std::floor(e.y1 - clip_y0)), 0, bh - 1);
+            for (int r = r0; r <= r1; ++r) {
+                if (row_conflict_ptr[r]) tl_redges[tl_rcur[static_cast<size_t>(r)]++] = ei;
+            }
+        }
+
+        const ReplayEdge* edges_ptr = tl_edges.data();
+        const int* crows_ptr = tl_crows.data();
+        const uint32_t* roff_ptr = tl_roff.data();
+        const uint32_t* redges_ptr = tl_redges.data();
+        const size_t ncrows = tl_crows.size();
+        auto replay_one_row = [&](size_t cidx) {
+            int y = crows_ptr[cidx];
+            float* dst = out.cov.data() + static_cast<size_t>(y) * static_cast<size_t>(bw);
+            std::memset(dst, 0, static_cast<size_t>(bw) * sizeof(float));
+            uint32_t rs = roff_ptr[static_cast<size_t>(y)];
+            uint32_t re = roff_ptr[static_cast<size_t>(y + 1)];
+            if (rs == re) return;
+
+            struct SubHit { uint32_t px; float fx; int32_t dir; };
+            struct PixHit { float fx; int32_t dir; };
+            thread_local std::vector<SubHit> hits;
+            thread_local std::vector<uint32_t> cnt;
+            thread_local std::vector<uint32_t> off;
+            thread_local std::vector<PixHit> buckets;
+            if (cnt.size() < static_cast<size_t>(bw)) cnt.resize(static_cast<size_t>(bw));
+            if (off.size() < static_cast<size_t>(bw + 1)) off.resize(static_cast<size_t>(bw + 1));
+
+            for (int sy = 0; sy < SS_Y; ++sy) {
+                double yy = static_cast<double>(by0 + y) + (static_cast<double>(sy) + 0.5) * (1.0 / static_cast<double>(SS_Y));
+                hits.clear();
+                int32_t w = 0;
+                for (uint32_t p = rs; p < re; ++p) {
+                    const auto& e = edges_ptr[redges_ptr[p]];
+                    if (yy < e.y0 || yy >= e.y1) continue;
+                    double x_cur = e.x0 + (yy - e.y0) * e.dx_dy;
+                    if (x_cur <= d_bx0) {
+                        w += e.dir;
+                    } else if (x_cur < d_bx1) {
+                        double rx = x_cur - d_bx0;
+                        int px = static_cast<int>(rx);
+                        if (px >= bw) px = bw - 1;
+                        hits.push_back({static_cast<uint32_t>(px), static_cast<float>(rx - static_cast<double>(px)), e.dir});
+                    }
+                }
+                if (hits.empty()) {
+                    if (is_nz ? (w != 0) : ((w & 1) != 0)) {
+                        for (int x = 0; x < bw; ++x) dst[x] += inv_ss;
+                    }
+                    continue;
+                }
+                std::memset(cnt.data(), 0, static_cast<size_t>(bw) * sizeof(uint32_t));
+                for (const auto& h : hits) cnt[h.px]++;
+                uint32_t sum = 0;
+                for (int x = 0; x < bw; ++x) { off[x] = sum; sum += cnt[x]; }
+                off[bw] = sum;
+                buckets.resize(sum);
+                for (const auto& h : hits) buckets[off[h.px]++] = {h.fx, h.dir};
+                for (int x = 0; x < bw; ++x) {
+                    uint32_t c = cnt[x];
+                    if (c == 0) {
+                        if (is_nz ? (w != 0) : ((w & 1) != 0)) dst[x] += inv_ss;
+                        continue;
+                    }
+                    PixHit* b = buckets.data() + (off[x] - c);
+                    if (c == 1) {
+                        float fx = b[0].fx;
+                        float cov = 0.0f;
+                        if (is_nz ? (w != 0) : ((w & 1) != 0)) cov += fx;
+                        w += b[0].dir;
+                        if (is_nz ? (w != 0) : ((w & 1) != 0)) cov += (1.0f - fx);
+                        dst[x] += cov * inv_ss;
+                        continue;
+                    }
+                    if (c <= 24) {
+                        for (uint32_t i = 1; i < c; ++i) {
+                            PixHit key = b[i];
+                            int32_t j = static_cast<int32_t>(i) - 1;
+                            while (j >= 0 && b[j].fx > key.fx) { b[j + 1] = b[j]; --j; }
+                            b[j + 1] = key;
+                        }
+                    } else {
+                        std::sort(b, b + c, [](const PixHit& a, const PixHit& b2) { return a.fx < b2.fx; });
+                    }
+                    float prev_x = 0.0f;
+                    float cov = 0.0f;
+                    for (uint32_t i = 0; i < c; ++i) {
+                        float fx = b[i].fx;
+                        if (is_nz ? (w != 0) : ((w & 1) != 0)) cov += (fx - prev_x);
+                        w += b[i].dir;
+                        prev_x = fx;
+                    }
+                    if (is_nz ? (w != 0) : ((w & 1) != 0)) cov += (1.0f - prev_x);
+                    dst[x] += cov * inv_ss;
+                }
+            }
+        };
+        if (ncrows >= 64 && static_cast<int64_t>(bw) * static_cast<int64_t>(ncrows) >= 32768) {
+            ThreadPool::global().parallel_for(ncrows, replay_one_row);
+        } else {
+            for (size_t c = 0; c < ncrows; ++c) replay_one_row(c);
         }
     }
 }

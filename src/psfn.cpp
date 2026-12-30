@@ -1541,55 +1541,115 @@ void optimize_u32_spans(Function& fn) {
         // Compute liveness after span to only convert live out_regs back to f64
         std::vector<bool> live_after(fn.reg_count, false);
         for (uint16_t r : fn.reg_outputs) if (r < fn.reg_count) live_after[r] = true;
+        bool has_later_loop = false;
         for (size_t k = end; k < N; ++k) {
             const auto& ins = fn.reg_code[k];
             if (ins.a < fn.reg_count) live_after[ins.a] = true;
             if (ins.b < fn.reg_count) live_after[ins.b] = true;
+            if (ins.op == ROp::BlendPhi || ins.op == ROp::IfElseMid || ins.op == ROp::LoopEnd) {
+                if (ins.op == ROp::LoopEnd) has_later_loop = true;
+                size_t p_start = static_cast<size_t>(ins.a);
+                size_t p_cnt = static_cast<size_t>(ins.b);
+                for (size_t pi = 0; pi < p_cnt && p_start + pi < fn.reg_phis.size(); ++pi) {
+                    const auto& ph = fn.reg_phis[p_start + pi];
+                    if (ph.dst < fn.reg_count) live_after[ph.dst] = true;
+                    if (ph.src < fn.reg_count) live_after[ph.src] = true;
+                }
+            }
         }
         for (uint16_t r = 0; r < fn.reg_count; ++r) {
-            if (written[r] && live_after[r]) span.out_regs.push_back(r);
+            if (written[r] && (live_after[r] || has_later_loop)) span.out_regs.push_back(r);
         }
 
-        // Peephole fuse adjacent U32 pairs when intermediate dst is immediately overwritten!
-        span.code.reserve(raw.size());
+        // Peephole pass 1: fuse adjacent U32 pairs when intermediate dst is immediately overwritten!
+        std::vector<Function::U32Instr> mid;
+        mid.reserve(raw.size());
         for (size_t i = 0; i < raw.size(); ++i) {
             const auto& u0 = raw[i];
             if (i + 1 < raw.size()) {
                 const auto& u1 = raw[i + 1];
-                // Mul(a, a) -> dst; AddConst(dst, k) -> dst  ==> SqAddConst(dst, a, k)
                 if (u0.op == U32Op::Mul && u0.a == u0.b && u1.op == U32Op::AddConst &&
                     u1.a == u0.dst && u1.dst == u0.dst) {
-                    span.code.push_back({U32Op::SqAddConst, 0, u1.dst, u0.a, 0, u1.arg32, 0});
+                    mid.push_back({U32Op::SqAddConst, 0, u1.dst, u0.a, 0, u1.arg32, 0, 0, 0});
                     ++i; continue;
                 }
-                // MulConst(a, c) -> dst; AddConst(dst, k) -> dst ==> MulAddConst(dst, a, k, c)
                 if (u0.op == U32Op::MulConst && u1.op == U32Op::AddConst &&
                     u1.a == u0.dst && u1.dst == u0.dst) {
-                    span.code.push_back({U32Op::MulAddConst, 0, u1.dst, u0.a, 0, u1.arg32, u0.arg32});
+                    mid.push_back({U32Op::MulAddConst, 0, u1.dst, u0.a, 0, u1.arg32, u0.arg32, 0, 0});
                     ++i; continue;
                 }
-                // Xor(a, b) -> dst; AndConst(dst, m) -> dst ==> XorAndConst(dst, a, b, m)
                 if (u0.op == U32Op::Xor && u1.op == U32Op::AndConst &&
                     u1.a == u0.dst && u1.dst == u0.dst) {
-                    span.code.push_back({U32Op::XorAndConst, 0, u1.dst, u0.a, u0.b, u1.arg32, 0});
+                    mid.push_back({U32Op::XorAndConst, 0, u1.dst, u0.a, u0.b, u1.arg32, 0, 0, 0});
                     ++i; continue;
                 }
-                // Add(a, b) -> dst; AndConst(dst, m) -> dst ==> AddAndConst(dst, a, b, m)
                 if (u0.op == U32Op::Add && u1.op == U32Op::AndConst &&
                     u1.a == u0.dst && u1.dst == u0.dst) {
-                    span.code.push_back({U32Op::AddAndConst, 0, u1.dst, u0.a, u0.b, u1.arg32, 0});
+                    mid.push_back({U32Op::AddAndConst, 0, u1.dst, u0.a, u0.b, u1.arg32, 0, 0, 0});
                     ++i; continue;
                 }
-                // Xor(a, b) -> dst; ModConst(dst, P, M) -> dst ==> XorModConst(dst, a, b, P, M)
                 if (u0.op == U32Op::Xor && u1.op == U32Op::ModConst &&
                     u1.a == u0.dst && u1.dst == u0.dst) {
-                    span.code.push_back({U32Op::XorModConst, 0, u1.dst, u0.a, u0.b, u1.arg32, u1.imm2});
+                    mid.push_back({U32Op::XorModConst, 0, u1.dst, u0.a, u0.b, u1.arg32, u1.imm2, 0, 0});
                     ++i; continue;
                 }
-                // Add(a, b) -> dst; ModConst(dst, P, M) -> dst ==> AddModConst(dst, a, b, P, M)
                 if (u0.op == U32Op::Add && u1.op == U32Op::ModConst &&
                     u1.a == u0.dst && u1.dst == u0.dst) {
-                    span.code.push_back({U32Op::AddModConst, 0, u1.dst, u0.a, u0.b, u1.arg32, u1.imm2});
+                    mid.push_back({U32Op::AddModConst, 0, u1.dst, u0.a, u0.b, u1.arg32, u1.imm2, 0, 0});
+                    ++i; continue;
+                }
+            }
+            mid.push_back(u0);
+        }
+
+        // Peephole pass 2: fuse full Feistel rounds (SqAddConst/MulAddConst + Add/Xor + And/Mod)
+        // when the temporary register u0.dst is dead immediately after u1!
+        std::vector<uint8_t> dst_dead_after_next(mid.size(), 0);
+        {
+            std::vector<uint8_t> live(fn.reg_count, 0);
+            for (uint16_t r : span.out_regs) if (r < fn.reg_count) live[r] = 1;
+            for (size_t i = mid.size(); i-- > 0;) {
+                const auto& u = mid[i];
+                if (i > 0) {
+                    uint16_t t = mid[i - 1].dst;
+                    // If u overwrites t, or t is not live after u, then t is dead after u!
+                    if (u.dst == t || (t < fn.reg_count && !live[t])) {
+                        dst_dead_after_next[i - 1] = 1;
+                    }
+                }
+                if (u.dst < fn.reg_count) live[u.dst] = 0;
+                if (u.op != U32Op::LoadConst && u.a < fn.reg_count) live[u.a] = 1;
+                if ((u.op == U32Op::Add || u.op == U32Op::Sub || u.op == U32Op::Mul ||
+                     u.op == U32Op::And || u.op == U32Op::Or || u.op == U32Op::Xor ||
+                     u.op == U32Op::XorAndConst || u.op == U32Op::AddAndConst ||
+                     u.op == U32Op::XorModConst || u.op == U32Op::AddModConst) && u.b < fn.reg_count) {
+                    live[u.b] = 1;
+                }
+            }
+        }
+        span.code.reserve(mid.size());
+        for (size_t i = 0; i < mid.size(); ++i) {
+            const auto& u0 = mid[i];
+            if (i + 1 < mid.size() && dst_dead_after_next[i] &&
+                (u0.op == U32Op::SqAddConst || u0.op == U32Op::MulAddConst)) {
+                const auto& u1 = mid[i + 1];
+                bool is_comb = (u1.op == U32Op::AddAndConst || u1.op == U32Op::XorAndConst ||
+                                u1.op == U32Op::AddModConst || u1.op == U32Op::XorModConst);
+                if (is_comb && (u1.a == u0.dst || u1.b == u0.dst) && !(u1.a == u0.dst && u1.b == u0.dst)) {
+                    uint16_t other = (u1.a == u0.dst) ? u1.b : u1.a;
+                    U32Op fop = U32Op::FeistelSqAddAnd;
+                    if (u0.op == U32Op::SqAddConst) {
+                        if (u1.op == U32Op::AddAndConst) fop = U32Op::FeistelSqAddAnd;
+                        else if (u1.op == U32Op::XorAndConst) fop = U32Op::FeistelSqXorAnd;
+                        else if (u1.op == U32Op::AddModConst) fop = U32Op::FeistelSqAddMod;
+                        else fop = U32Op::FeistelSqXorMod;
+                    } else {
+                        if (u1.op == U32Op::AddAndConst) fop = U32Op::FeistelMulAddAnd;
+                        else if (u1.op == U32Op::XorAndConst) fop = U32Op::FeistelMulXorAnd;
+                        else if (u1.op == U32Op::AddModConst) fop = U32Op::FeistelMulAddMod;
+                        else fop = U32Op::FeistelMulXorMod;
+                    }
+                    span.code.push_back({fop, 0, u1.dst, u0.a, other, u1.arg32, u1.imm2, u0.arg32, u0.imm2});
                     ++i; continue;
                 }
             }
@@ -1665,12 +1725,12 @@ inline __m256i barrett_mod_u32x8(__m256i a, __m256i vP, __m256i vM) noexcept {
 
 template <int MAX_NVEC>
 void run_u32_span_avx2(const Function::U32Span& span, __m256d* regs_f64, int reg_stride,
-                       int nvec_f64) noexcept {
+                       int nvec_f64) {
     // Each 2 f64 vectors (8 pixels) pack into 1 __m256i (8 uint32 lanes)!
     constexpr int MAX_IVEC = (MAX_NVEC + 1) / 2;
     const int nivec = (nvec_f64 + 1) / 2;
 
-    // Allocate compact L1-hot u32 register file on stack for max reg used in span
+    // Allocate compact L1-hot u32 register file in thread_local scratch (zero stack bloat!)
     uint16_t max_r = 0;
     for (uint16_t r : span.in_regs) max_r = std::max(max_r, r);
     for (uint16_t r : span.out_regs) max_r = std::max(max_r, r);
@@ -1678,23 +1738,34 @@ void run_u32_span_avx2(const Function::U32Span& span, __m256d* regs_f64, int reg
         max_r = std::max({max_r, u.dst, u.a, u.b});
     }
     const int nregs = static_cast<int>(max_r) + 1;
-    // Stack buffer if small, else 32-byte aligned vector
     struct alignas(32) AlignedM256i { __m256i v; };
-    alignas(32) __m256i stack_buf[16 * MAX_IVEC];
-    std::vector<AlignedM256i> heap_buf;
-    __m256i* iregs = stack_buf;
-    if (nregs > 16) {
-        heap_buf.resize(static_cast<size_t>(nregs) * MAX_IVEC);
-        iregs = reinterpret_cast<__m256i*>(heap_buf.data());
-    }
+    thread_local std::vector<AlignedM256i> tl_iregs;
+    const size_t need_iregs = static_cast<size_t>(nregs) * MAX_IVEC;
+    if (tl_iregs.size() < need_iregs) tl_iregs.resize(need_iregs);
+    __m256i* iregs = reinterpret_cast<__m256i*>(tl_iregs.data());
 
-    // Pack f64 -> u32 (inputs are proven in [0, 2^31-1] or [0, 2^32-1])
+    // Pack f64 -> u32 across full [0, 2^32 - 1] range without signed 2^31 saturation
+    const __m256d v2p31 = _mm256_set1_pd(2147483648.0);
+    alignas(16) static constexpr int32_t SIGN_XOR_LUT[16][4] = {
+        {0,0,0,0}, {INT32_MIN,0,0,0}, {0,INT32_MIN,0,0}, {INT32_MIN,INT32_MIN,0,0},
+        {0,0,INT32_MIN,0}, {INT32_MIN,0,INT32_MIN,0}, {0,INT32_MIN,INT32_MIN,0}, {INT32_MIN,INT32_MIN,INT32_MIN,0},
+        {0,0,0,INT32_MIN}, {INT32_MIN,0,0,INT32_MIN}, {0,INT32_MIN,0,INT32_MIN}, {INT32_MIN,INT32_MIN,0,INT32_MIN},
+        {0,0,INT32_MIN,INT32_MIN}, {INT32_MIN,0,INT32_MIN,INT32_MIN}, {0,INT32_MIN,INT32_MIN,INT32_MIN}, {INT32_MIN,INT32_MIN,INT32_MIN,INT32_MIN}
+    };
+    auto cvt_pd_to_u32 = [&](__m256d d) noexcept -> __m128i {
+        __m256d ge = _mm256_cmp_pd(d, v2p31, _CMP_GE_OQ);
+        int mask = _mm256_movemask_pd(ge);
+        if (mask == 0) return _mm256_cvttpd_epi32(d);
+        __m256d adj = _mm256_sub_pd(d, _mm256_and_pd(ge, v2p31));
+        __m128i sxor = _mm_load_si128(reinterpret_cast<const __m128i*>(SIGN_XOR_LUT[mask]));
+        return _mm_xor_si128(_mm256_cvttpd_epi32(adj), sxor);
+    };
     for (uint16_t r : span.in_regs) {
         const __m256d* src = regs_f64 + static_cast<size_t>(r) * reg_stride;
         __m256i* dst = iregs + static_cast<size_t>(r) * MAX_IVEC;
         for (int iv = 0; iv < nivec; ++iv) {
-            __m128i lo = _mm256_cvttpd_epi32(src[2 * iv]);
-            __m128i hi = (2 * iv + 1 < nvec_f64) ? _mm256_cvttpd_epi32(src[2 * iv + 1]) : _mm_setzero_si128();
+            __m128i lo = cvt_pd_to_u32(src[2 * iv]);
+            __m128i hi = (2 * iv + 1 < nvec_f64) ? cvt_pd_to_u32(src[2 * iv + 1]) : _mm_setzero_si128();
             dst[iv] = _mm256_set_m128i(hi, lo);
         }
     }
@@ -1705,9 +1776,9 @@ void run_u32_span_avx2(const Function::U32Span& span, __m256d* regs_f64, int reg
 
     for (size_t pc = 0; pc < clen; ++pc) {
         const auto ins = code[pc];
-        __m256i* __restrict D = iregs + static_cast<size_t>(ins.dst) * MAX_IVEC;
-        const __m256i* __restrict A = iregs + static_cast<size_t>(ins.a) * MAX_IVEC;
-        const __m256i* __restrict B = iregs + static_cast<size_t>(ins.b) * MAX_IVEC;
+        __m256i* D = iregs + static_cast<size_t>(ins.dst) * MAX_IVEC;
+        const __m256i* A = iregs + static_cast<size_t>(ins.a) * MAX_IVEC;
+        const __m256i* B = iregs + static_cast<size_t>(ins.b) * MAX_IVEC;
 
         switch (ins.op) {
         case U32Op::LoadConst: {
@@ -1808,6 +1879,90 @@ void run_u32_span_avx2(const Function::U32Span& span, __m256d* regs_f64, int reg
             }
             break;
         }
+        case U32Op::FeistelSqAddAnd: {
+            __m256i vk = _mm256_set1_epi32(static_cast<int32_t>(ins.imm3));
+            __m256i vm = _mm256_set1_epi32(static_cast<int32_t>(ins.arg32));
+            for (int i = 0; i < nivec; ++i) {
+                __m256i a = A[i];
+                __m256i t = _mm256_add_epi32(_mm256_mullo_epi32(a, a), vk);
+                D[i] = _mm256_and_si256(_mm256_add_epi32(t, B[i]), vm);
+            }
+            break;
+        }
+        case U32Op::FeistelSqXorAnd: {
+            __m256i vk = _mm256_set1_epi32(static_cast<int32_t>(ins.imm3));
+            __m256i vm = _mm256_set1_epi32(static_cast<int32_t>(ins.arg32));
+            for (int i = 0; i < nivec; ++i) {
+                __m256i a = A[i];
+                __m256i t = _mm256_add_epi32(_mm256_mullo_epi32(a, a), vk);
+                D[i] = _mm256_and_si256(_mm256_xor_si256(t, B[i]), vm);
+            }
+            break;
+        }
+        case U32Op::FeistelSqAddMod: {
+            __m256i vk = _mm256_set1_epi32(static_cast<int32_t>(ins.imm3));
+            __m256i vP = _mm256_set1_epi32(static_cast<int32_t>(ins.arg32));
+            __m256i vM = _mm256_set1_epi32(static_cast<int32_t>(ins.imm2));
+            for (int i = 0; i < nivec; ++i) {
+                __m256i a = A[i];
+                __m256i t = _mm256_add_epi32(_mm256_mullo_epi32(a, a), vk);
+                D[i] = barrett_mod_u32x8(_mm256_add_epi32(t, B[i]), vP, vM);
+            }
+            break;
+        }
+        case U32Op::FeistelSqXorMod: {
+            __m256i vk = _mm256_set1_epi32(static_cast<int32_t>(ins.imm3));
+            __m256i vP = _mm256_set1_epi32(static_cast<int32_t>(ins.arg32));
+            __m256i vM = _mm256_set1_epi32(static_cast<int32_t>(ins.imm2));
+            for (int i = 0; i < nivec; ++i) {
+                __m256i a = A[i];
+                __m256i t = _mm256_add_epi32(_mm256_mullo_epi32(a, a), vk);
+                D[i] = barrett_mod_u32x8(_mm256_xor_si256(t, B[i]), vP, vM);
+            }
+            break;
+        }
+        case U32Op::FeistelMulAddAnd: {
+            __m256i vc = _mm256_set1_epi32(static_cast<int32_t>(ins.imm4));
+            __m256i vk = _mm256_set1_epi32(static_cast<int32_t>(ins.imm3));
+            __m256i vm = _mm256_set1_epi32(static_cast<int32_t>(ins.arg32));
+            for (int i = 0; i < nivec; ++i) {
+                __m256i t = _mm256_add_epi32(_mm256_mullo_epi32(A[i], vc), vk);
+                D[i] = _mm256_and_si256(_mm256_add_epi32(t, B[i]), vm);
+            }
+            break;
+        }
+        case U32Op::FeistelMulXorAnd: {
+            __m256i vc = _mm256_set1_epi32(static_cast<int32_t>(ins.imm4));
+            __m256i vk = _mm256_set1_epi32(static_cast<int32_t>(ins.imm3));
+            __m256i vm = _mm256_set1_epi32(static_cast<int32_t>(ins.arg32));
+            for (int i = 0; i < nivec; ++i) {
+                __m256i t = _mm256_add_epi32(_mm256_mullo_epi32(A[i], vc), vk);
+                D[i] = _mm256_and_si256(_mm256_xor_si256(t, B[i]), vm);
+            }
+            break;
+        }
+        case U32Op::FeistelMulAddMod: {
+            __m256i vc = _mm256_set1_epi32(static_cast<int32_t>(ins.imm4));
+            __m256i vk = _mm256_set1_epi32(static_cast<int32_t>(ins.imm3));
+            __m256i vP = _mm256_set1_epi32(static_cast<int32_t>(ins.arg32));
+            __m256i vM = _mm256_set1_epi32(static_cast<int32_t>(ins.imm2));
+            for (int i = 0; i < nivec; ++i) {
+                __m256i t = _mm256_add_epi32(_mm256_mullo_epi32(A[i], vc), vk);
+                D[i] = barrett_mod_u32x8(_mm256_add_epi32(t, B[i]), vP, vM);
+            }
+            break;
+        }
+        case U32Op::FeistelMulXorMod: {
+            __m256i vc = _mm256_set1_epi32(static_cast<int32_t>(ins.imm4));
+            __m256i vk = _mm256_set1_epi32(static_cast<int32_t>(ins.imm3));
+            __m256i vP = _mm256_set1_epi32(static_cast<int32_t>(ins.arg32));
+            __m256i vM = _mm256_set1_epi32(static_cast<int32_t>(ins.imm2));
+            for (int i = 0; i < nivec; ++i) {
+                __m256i t = _mm256_add_epi32(_mm256_mullo_epi32(A[i], vc), vk);
+                D[i] = barrett_mod_u32x8(_mm256_xor_si256(t, B[i]), vP, vM);
+            }
+            break;
+        }
         }
     }
 
@@ -1833,20 +1988,17 @@ void run_u32_span_avx2(const Function::U32Span& span, __m256d* regs_f64, int reg
 
 template <int MAX_NVEC>
 void eval_reg_ir_chunk_avx2(const Function& fn, const double* xs, const double* ys, int count,
-                            double* out_interleaved) noexcept {
+                            double* out_interleaved) {
     constexpr double RAD2DEG = 180.0 / 3.14159265358979323846;
 
     const int nvec = (count + 3) >> 2;
     const int nregs = std::max<int>(fn.reg_count, 2);
 
     struct alignas(32) AlignedM256d { __m256d v; };
-    alignas(32) __m256d stack_regs[24 * MAX_NVEC];
-    std::vector<AlignedM256d> heap_regs;
-    __m256d* regs = stack_regs;
-    if (nregs > 24) {
-        heap_regs.resize(static_cast<size_t>(nregs) * MAX_NVEC);
-        regs = reinterpret_cast<__m256d*>(heap_regs.data());
-    }
+    thread_local std::vector<AlignedM256d> tl_regs;
+    const size_t need_regs = static_cast<size_t>(nregs) * MAX_NVEC;
+    if (tl_regs.size() < need_regs) tl_regs.resize(need_regs);
+    __m256d* regs = reinterpret_cast<__m256d*>(tl_regs.data());
 
     // Load & clamp 2D inputs into reg 0 and reg 1
     const __m256d d0_lo = _mm256_set1_pd(fn.domain[0]);
@@ -1904,15 +2056,15 @@ void eval_reg_ir_chunk_avx2(const Function& fn, const double* xs, const double* 
         uint32_t saved_alive;
     };
 
-    MaskFrame mask_stk[64];
+    thread_local MaskFrame mask_stk[64];
     int msp = 0;
     for (int v = 0; v < MASK_LEN; ++v) mask_stk[0].mask[v] = vall1;
     mask_stk[0].saved_alive = alive;
 
-    LoopFrame loop_stk[16];
+    thread_local LoopFrame loop_stk[16];
     int lsp = 0;
 
-    ElseFrame else_stk[64];
+    thread_local ElseFrame else_stk[64];
     int esp = 0;
 
     using ROp = Function::ROp;
@@ -1932,9 +2084,9 @@ void eval_reg_ir_chunk_avx2(const Function& fn, const double* xs, const double* 
 
     while (pc < clen) {
         const auto ins = code[pc++];
-        __m256d* __restrict D = regs + static_cast<size_t>(ins.dst) * MAX_NVEC;
-        const __m256d* __restrict A = regs + static_cast<size_t>(ins.a) * MAX_NVEC;
-        const __m256d* __restrict B = regs + static_cast<size_t>(ins.b) * MAX_NVEC;
+        __m256d* D = regs + static_cast<size_t>(ins.dst) * MAX_NVEC;
+        const __m256d* A = regs + static_cast<size_t>(ins.a) * MAX_NVEC;
+        const __m256d* B = regs + static_cast<size_t>(ins.b) * MAX_NVEC;
 
         switch (ins.op) {
         case ROp::LoadConst: {
@@ -2430,14 +2582,703 @@ void eval_reg_ir_chunk_avx2(const Function& fn, const double* xs, const double* 
 }
 #endif // __AVX2__
 
+// Portable columnar Register-IR + U32Span evaluator (auto-vectorizes to ARM64 NEON / x86 SSE2 / AVX2!)
+// Eliminates AVX2-only dependency and prevents eval() <-> eval_batch_2d() recursion on ARM64!
+template <int MAX_N>
+void run_u32_span_portable(const Function::U32Span& span, double* regs_f64, int reg_stride, int count) {
+    uint16_t max_r = 0;
+    for (uint16_t r : span.in_regs) max_r = std::max(max_r, r);
+    for (uint16_t r : span.out_regs) max_r = std::max(max_r, r);
+    for (const auto& u : span.code) max_r = std::max({max_r, u.dst, u.a, u.b});
+    const int nregs = static_cast<int>(max_r) + 1;
+
+    thread_local std::vector<uint32_t> tl_iregs;
+    const size_t need_iregs = static_cast<size_t>(nregs) * MAX_N;
+    if (tl_iregs.size() < need_iregs) tl_iregs.resize(need_iregs);
+    uint32_t* iregs = tl_iregs.data();
+
+    for (uint16_t r : span.in_regs) {
+        const double* src = regs_f64 + static_cast<size_t>(r) * reg_stride;
+        uint32_t* dst = iregs + static_cast<size_t>(r) * MAX_N;
+        for (int i = 0; i < count; ++i) dst[i] = static_cast<uint32_t>(static_cast<int64_t>(src[i]));
+    }
+
+    using U32Op = Function::U32Op;
+    const auto* code = span.code.data();
+    const size_t clen = span.code.size();
+
+    for (size_t pc = 0; pc < clen; ++pc) {
+        const auto ins = code[pc];
+        uint32_t* D = iregs + static_cast<size_t>(ins.dst) * MAX_N;
+        const uint32_t* A = iregs + static_cast<size_t>(ins.a) * MAX_N;
+        const uint32_t* B = iregs + static_cast<size_t>(ins.b) * MAX_N;
+        switch (ins.op) {
+        case U32Op::LoadConst:
+            for (int i = 0; i < count; ++i) D[i] = ins.arg32;
+            break;
+        case U32Op::Mov:
+            for (int i = 0; i < count; ++i) D[i] = A[i];
+            break;
+        case U32Op::Add:
+            for (int i = 0; i < count; ++i) D[i] = A[i] + B[i];
+            break;
+        case U32Op::Sub:
+            for (int i = 0; i < count; ++i) D[i] = A[i] - B[i];
+            break;
+        case U32Op::Mul:
+            for (int i = 0; i < count; ++i) D[i] = A[i] * B[i];
+            break;
+        case U32Op::And:
+            for (int i = 0; i < count; ++i) D[i] = A[i] & B[i];
+            break;
+        case U32Op::Or:
+            for (int i = 0; i < count; ++i) D[i] = A[i] | B[i];
+            break;
+        case U32Op::Xor:
+            for (int i = 0; i < count; ++i) D[i] = A[i] ^ B[i];
+            break;
+        case U32Op::AddConst:
+            for (int i = 0; i < count; ++i) D[i] = A[i] + ins.arg32;
+            break;
+        case U32Op::MulConst:
+            for (int i = 0; i < count; ++i) D[i] = A[i] * ins.arg32;
+            break;
+        case U32Op::AndConst:
+            for (int i = 0; i < count; ++i) D[i] = A[i] & ins.arg32;
+            break;
+        case U32Op::XorConst:
+            for (int i = 0; i < count; ++i) D[i] = A[i] ^ ins.arg32;
+            break;
+        case U32Op::ModConst: {
+            const uint32_t d = ins.arg32;
+            const uint64_t mul = ins.imm2;
+            for (int i = 0; i < count; ++i) {
+                uint32_t s = A[i];
+                uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(s) * mul) >> 32);
+                uint32_t r = s - q * d;
+                if (r >= d) r -= d;
+                D[i] = r;
+            }
+            break;
+        }
+        case U32Op::SqAddConst:
+            for (int i = 0; i < count; ++i) D[i] = A[i] * A[i] + ins.arg32;
+            break;
+        case U32Op::MulAddConst:
+            for (int i = 0; i < count; ++i) D[i] = A[i] * ins.imm2 + ins.arg32;
+            break;
+        case U32Op::XorAndConst:
+            for (int i = 0; i < count; ++i) D[i] = (A[i] ^ B[i]) & ins.arg32;
+            break;
+        case U32Op::AddAndConst:
+            for (int i = 0; i < count; ++i) D[i] = (A[i] + B[i]) & ins.arg32;
+            break;
+        case U32Op::XorModConst: {
+            const uint32_t d = ins.arg32;
+            const uint64_t mul = ins.imm2;
+            for (int i = 0; i < count; ++i) {
+                uint32_t s = A[i] ^ B[i];
+                uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(s) * mul) >> 32);
+                uint32_t r = s - q * d;
+                if (r >= d) r -= d;
+                D[i] = r;
+            }
+            break;
+        }
+        case U32Op::AddModConst: {
+            const uint32_t d = ins.arg32;
+            const uint64_t mul = ins.imm2;
+            for (int i = 0; i < count; ++i) {
+                uint32_t s = A[i] + B[i];
+                uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(s) * mul) >> 32);
+                uint32_t r = s - q * d;
+                if (r >= d) r -= d;
+                D[i] = r;
+            }
+            break;
+        }
+        case U32Op::FeistelSqAddAnd: {
+            const uint32_t k = ins.imm3, m = ins.arg32;
+            for (int i = 0; i < count; ++i) D[i] = ((A[i] * A[i] + k) + B[i]) & m;
+            break;
+        }
+        case U32Op::FeistelSqXorAnd: {
+            const uint32_t k = ins.imm3, m = ins.arg32;
+            for (int i = 0; i < count; ++i) D[i] = ((A[i] * A[i] + k) ^ B[i]) & m;
+            break;
+        }
+        case U32Op::FeistelSqAddMod: {
+            const uint32_t k = ins.imm3, d = ins.arg32;
+            const uint64_t mul = ins.imm2;
+            for (int i = 0; i < count; ++i) {
+                uint32_t s = (A[i] * A[i] + k) + B[i];
+                uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(s) * mul) >> 32);
+                uint32_t r = s - q * d;
+                if (r >= d) r -= d;
+                D[i] = r;
+            }
+            break;
+        }
+        case U32Op::FeistelSqXorMod: {
+            const uint32_t k = ins.imm3, d = ins.arg32;
+            const uint64_t mul = ins.imm2;
+            for (int i = 0; i < count; ++i) {
+                uint32_t s = (A[i] * A[i] + k) ^ B[i];
+                uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(s) * mul) >> 32);
+                uint32_t r = s - q * d;
+                if (r >= d) r -= d;
+                D[i] = r;
+            }
+            break;
+        }
+        case U32Op::FeistelMulAddAnd: {
+            const uint32_t c = ins.imm4, k = ins.imm3, m = ins.arg32;
+            for (int i = 0; i < count; ++i) D[i] = ((A[i] * c + k) + B[i]) & m;
+            break;
+        }
+        case U32Op::FeistelMulXorAnd: {
+            const uint32_t c = ins.imm4, k = ins.imm3, m = ins.arg32;
+            for (int i = 0; i < count; ++i) D[i] = ((A[i] * c + k) ^ B[i]) & m;
+            break;
+        }
+        case U32Op::FeistelMulAddMod: {
+            const uint32_t c = ins.imm4, k = ins.imm3, d = ins.arg32;
+            const uint64_t mul = ins.imm2;
+            for (int i = 0; i < count; ++i) {
+                uint32_t s = (A[i] * c + k) + B[i];
+                uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(s) * mul) >> 32);
+                uint32_t r = s - q * d;
+                if (r >= d) r -= d;
+                D[i] = r;
+            }
+            break;
+        }
+        case U32Op::FeistelMulXorMod: {
+            const uint32_t c = ins.imm4, k = ins.imm3, d = ins.arg32;
+            const uint64_t mul = ins.imm2;
+            for (int i = 0; i < count; ++i) {
+                uint32_t s = (A[i] * c + k) ^ B[i];
+                uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(s) * mul) >> 32);
+                uint32_t r = s - q * d;
+                if (r >= d) r -= d;
+                D[i] = r;
+            }
+            break;
+        }
+        }
+    }
+
+    for (uint16_t r : span.out_regs) {
+        const uint32_t* __restrict src = iregs + static_cast<size_t>(r) * MAX_N;
+        double* __restrict dst = regs_f64 + static_cast<size_t>(r) * reg_stride;
+        for (int i = 0; i < count; ++i) dst[i] = static_cast<double>(src[i]);
+    }
+}
+
+template <int MAX_N>
+void eval_reg_ir_chunk_portable(const Function& fn, const double* xs, const double* ys, int count,
+                                double* out_interleaved) {
+    constexpr double DEG2RAD = 3.14159265358979323846 / 180.0;
+    constexpr double RAD2DEG = 180.0 / 3.14159265358979323846;
+
+    const int nregs = std::max<int>(fn.reg_count, 2);
+    thread_local std::vector<double> tl_regs;
+    const size_t need_regs = static_cast<size_t>(nregs) * MAX_N;
+    if (tl_regs.size() < need_regs) tl_regs.resize(need_regs, 0.0);
+    double* regs = tl_regs.data();
+
+    const double d0_lo = fn.domain[0], d0_hi = fn.domain[1];
+    const double d1_lo = fn.m >= 2 ? fn.domain[2] : 0.0;
+    const double d1_hi = fn.m >= 2 ? fn.domain[3] : 1.0;
+    for (int i = 0; i < count; ++i) {
+        regs[0 * MAX_N + i] = clamp_d(xs[i], d0_lo, d0_hi);
+        if (fn.m >= 2) regs[1 * MAX_N + i] = clamp_d(ys[i], d1_lo, d1_hi);
+    }
+
+    constexpr bool USE_MASK = (MAX_N <= 128);
+    struct MaskFrame {
+        uint8_t mask[USE_MASK ? MAX_N : 1];
+        int saved_alive = 0;
+    };
+    struct ElseFrame {
+        uint8_t mask[USE_MASK ? MAX_N : 1];
+        int alive_cnt = 0;
+        int saved_alive = 0;
+    };
+    struct LoopFrame {
+        int32_t remaining = 0;
+        int32_t body_pc = 0;
+        int saved_alive = 0;
+        int loop_alive = 0;
+        uint8_t changed[USE_MASK ? MAX_N : 1];
+        int32_t meta_idx = -1;
+        uint32_t iter = 0;
+        uint32_t next_ckpt = 16;
+        uint32_t saved_iter = 0;
+        double saved_state[4][USE_MASK ? MAX_N : 1];
+        double saved_acc[2][USE_MASK ? MAX_N : 1];
+        bool check_fixed_pt = false;
+    };
+
+    thread_local MaskFrame mask_stk[64];
+    thread_local ElseFrame else_stk[64];
+    thread_local LoopFrame loop_stk[16];
+    int msp = 0, esp = 0, lsp = 0;
+    int alive_cnt = count;
+    if constexpr (USE_MASK) {
+        for (int i = 0; i < count; ++i) mask_stk[0].mask[i] = 1;
+        for (int i = count; i < MAX_N; ++i) mask_stk[0].mask[i] = 0;
+        mask_stk[0].saved_alive = count;
+    }
+
+    const auto* code = fn.reg_code.data();
+    const int32_t clen = static_cast<int32_t>(fn.reg_code.size());
+    const double* cpool = fn.reg_consts.data();
+    const double* invpool = fn.reg_inv_consts.data();
+    const auto* phis = fn.reg_phis.data();
+    using ROp = Function::ROp;
+
+    for (int32_t pc = 0; pc < clen; ) {
+        const auto ins = code[pc++];
+        double* D = regs + static_cast<size_t>(ins.dst) * MAX_N;
+        const double* A = regs + static_cast<size_t>(ins.a) * MAX_N;
+        const double* B = regs + static_cast<size_t>(ins.b) * MAX_N;
+
+        switch (ins.op) {
+        case ROp::LoadConst: {
+            const double c = cpool[ins.arg32];
+            for (int i = 0; i < count; ++i) D[i] = c;
+            break;
+        }
+        case ROp::Mov:
+            for (int i = 0; i < count; ++i) D[i] = A[i];
+            break;
+        case ROp::Add:
+            for (int i = 0; i < count; ++i) D[i] = A[i] + B[i];
+            break;
+        case ROp::Sub:
+            for (int i = 0; i < count; ++i) D[i] = A[i] - B[i];
+            break;
+        case ROp::Mul:
+            for (int i = 0; i < count; ++i) D[i] = A[i] * B[i];
+            break;
+        case ROp::Div:
+            for (int i = 0; i < count; ++i) D[i] = (B[i] != 0.0) ? (A[i] / B[i]) : 0.0;
+            break;
+        case ROp::Idiv:
+            for (int i = 0; i < count; ++i) {
+                int64_t bv = static_cast<int64_t>(B[i]);
+                D[i] = (bv != 0) ? static_cast<double>(static_cast<int64_t>(A[i]) / bv) : 0.0;
+            }
+            break;
+        case ROp::Mod:
+            for (int i = 0; i < count; ++i) {
+                int64_t bv = static_cast<int64_t>(B[i]);
+                D[i] = (bv != 0) ? static_cast<double>(static_cast<int64_t>(A[i]) % bv) : 0.0;
+            }
+            break;
+        case ROp::AddConst: {
+            const double c = cpool[ins.arg32];
+            for (int i = 0; i < count; ++i) D[i] = A[i] + c;
+            break;
+        }
+        case ROp::SubConst: {
+            const double c = cpool[ins.arg32];
+            for (int i = 0; i < count; ++i) D[i] = A[i] - c;
+            break;
+        }
+        case ROp::MulConst: {
+            const double c = cpool[ins.arg32];
+            for (int i = 0; i < count; ++i) D[i] = A[i] * c;
+            break;
+        }
+        case ROp::AndConst: {
+            const int32_t m = ins.arg32;
+            for (int i = 0; i < count; ++i) D[i] = static_cast<double>(static_cast<int32_t>(static_cast<int64_t>(A[i])) & m);
+            break;
+        }
+        case ROp::XorConst: {
+            const int32_t m = ins.arg32;
+            for (int i = 0; i < count; ++i) D[i] = static_cast<double>(static_cast<int32_t>(static_cast<int64_t>(A[i])) ^ m);
+            break;
+        }
+        case ROp::ModConst: {
+            const double dv = cpool[ins.arg32];
+            const double inv_dv = invpool[ins.arg32];
+            for (int i = 0; i < count; ++i) {
+                double av = std::trunc(A[i]);
+                double q = std::trunc(av * inv_dv);
+                double r = av - q * dv;
+                if (dv > 0.0) {
+                    if (r >= dv) r -= dv;
+                    else if (r <= -dv) r += dv;
+                }
+                D[i] = r;
+            }
+            break;
+        }
+        case ROp::Abs:
+            for (int i = 0; i < count; ++i) D[i] = std::abs(A[i]);
+            break;
+        case ROp::Neg:
+            for (int i = 0; i < count; ++i) D[i] = -A[i];
+            break;
+        case ROp::Ceiling:
+            for (int i = 0; i < count; ++i) D[i] = std::ceil(A[i]);
+            break;
+        case ROp::Floor:
+            for (int i = 0; i < count; ++i) D[i] = std::floor(A[i]);
+            break;
+        case ROp::Round:
+            for (int i = 0; i < count; ++i) D[i] = std::floor(A[i] + 0.5);
+            break;
+        case ROp::Truncate:
+        case ROp::Cvi:
+            for (int i = 0; i < count; ++i) D[i] = std::trunc(A[i]);
+            break;
+        case ROp::Sqrt:
+            for (int i = 0; i < count; ++i) D[i] = (A[i] >= 0.0) ? std::sqrt(A[i]) : 0.0;
+            break;
+        case ROp::Sin:
+            for (int i = 0; i < count; ++i) D[i] = std::sin(A[i] * DEG2RAD);
+            break;
+        case ROp::Cos:
+            for (int i = 0; i < count; ++i) D[i] = std::cos(A[i] * DEG2RAD);
+            break;
+        case ROp::Atan:
+            for (int i = 0; i < count; ++i) {
+                double ang = std::atan2(A[i], B[i]) * RAD2DEG;
+                if (ang < 0.0) ang += 360.0;
+                D[i] = ang;
+            }
+            break;
+        case ROp::Exp:
+            for (int i = 0; i < count; ++i) D[i] = std::pow(A[i], B[i]);
+            break;
+        case ROp::Ln:
+            for (int i = 0; i < count; ++i) D[i] = (A[i] > 0.0) ? std::log(A[i]) : 0.0;
+            break;
+        case ROp::Log:
+            for (int i = 0; i < count; ++i) D[i] = (A[i] > 0.0) ? std::log10(A[i]) : 0.0;
+            break;
+        case ROp::Eq:
+            for (int i = 0; i < count; ++i) D[i] = (A[i] == B[i]) ? 1.0 : 0.0;
+            break;
+        case ROp::Ne:
+            for (int i = 0; i < count; ++i) D[i] = (A[i] != B[i]) ? 1.0 : 0.0;
+            break;
+        case ROp::Gt:
+            for (int i = 0; i < count; ++i) D[i] = (A[i] > B[i]) ? 1.0 : 0.0;
+            break;
+        case ROp::Ge:
+            for (int i = 0; i < count; ++i) D[i] = (A[i] >= B[i]) ? 1.0 : 0.0;
+            break;
+        case ROp::Lt:
+            for (int i = 0; i < count; ++i) D[i] = (A[i] < B[i]) ? 1.0 : 0.0;
+            break;
+        case ROp::Le:
+            for (int i = 0; i < count; ++i) D[i] = (A[i] <= B[i]) ? 1.0 : 0.0;
+            break;
+        case ROp::And:
+            for (int i = 0; i < count; ++i) D[i] = static_cast<double>(static_cast<int32_t>(static_cast<int64_t>(A[i])) & static_cast<int32_t>(static_cast<int64_t>(B[i])));
+            break;
+        case ROp::Or:
+            for (int i = 0; i < count; ++i) D[i] = static_cast<double>(static_cast<int32_t>(static_cast<int64_t>(A[i])) | static_cast<int32_t>(static_cast<int64_t>(B[i])));
+            break;
+        case ROp::Xor:
+            for (int i = 0; i < count; ++i) D[i] = static_cast<double>(static_cast<int32_t>(static_cast<int64_t>(A[i])) ^ static_cast<int32_t>(static_cast<int64_t>(B[i])));
+            break;
+        case ROp::Not:
+            for (int i = 0; i < count; ++i) {
+                int64_t v = static_cast<int64_t>(A[i]);
+                D[i] = (v == 0 || v == 1) ? static_cast<double>(1 - v) : static_cast<double>(~static_cast<int32_t>(v));
+            }
+            break;
+        case ROp::Bitshift:
+            for (int i = 0; i < count; ++i) {
+                uint32_t ua = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int64_t>(A[i])));
+                int32_t sh = static_cast<int32_t>(static_cast<int64_t>(B[i]));
+                uint32_t r = (sh >= 0 && sh < 32) ? (ua << sh) : ((sh < 0 && sh > -32) ? (ua >> (-sh)) : 0u);
+                D[i] = static_cast<double>(static_cast<int32_t>(r));
+            }
+            break;
+        case ROp::LoopBegin: {
+            if constexpr (USE_MASK) {
+                int32_t midx = static_cast<int32_t>(ins.a) - 1;
+                LoopFrame& lf = loop_stk[lsp++];
+                lf.remaining = ins.arg32;
+                lf.body_pc = pc;
+                lf.saved_alive = alive_cnt;
+                lf.loop_alive = alive_cnt;
+                std::memset(lf.changed, 0, sizeof(lf.changed));
+                lf.meta_idx = midx;
+                lf.iter = 0;
+                lf.next_ckpt = 16;
+                lf.saved_iter = 0;
+                lf.check_fixed_pt = (ins.b != 0);
+                if (midx >= 0) {
+                    MaskFrame& nf = mask_stk[msp + 1];
+                    const MaskFrame& cf = mask_stk[msp];
+                    std::memcpy(nf.mask, cf.mask, static_cast<size_t>(count));
+                    nf.saved_alive = alive_cnt;
+                    ++msp;
+                }
+            }
+            break;
+        }
+        case ROp::IfBreakLoop: {
+            if constexpr (USE_MASK) {
+                int next_alive = 0;
+                MaskFrame& nf = mask_stk[msp + 1];
+                const MaskFrame& cf = mask_stk[msp];
+                for (int i = 0; i < count; ++i) {
+                    uint8_t m = (cf.mask[i] && A[i] != 0.0) ? 1 : 0;
+                    nf.mask[i] = m;
+                    next_alive += m;
+                }
+                loop_stk[lsp - 1].loop_alive = next_alive;
+                if (next_alive == 0) {
+                    LoopFrame& lf = loop_stk[--lsp];
+                    if (lf.meta_idx >= 0) --msp;
+                    alive_cnt = lf.saved_alive;
+                    pc = ins.arg32;
+                } else {
+                    nf.saved_alive = next_alive;
+                    ++msp;
+                    alive_cnt = next_alive;
+                }
+            }
+            break;
+        }
+        case ROp::IfBegin: {
+            if constexpr (USE_MASK) {
+                int next_alive = 0;
+                MaskFrame& nf = mask_stk[msp + 1];
+                const MaskFrame& cf = mask_stk[msp];
+                for (int i = 0; i < count; ++i) {
+                    uint8_t m = (cf.mask[i] && A[i] != 0.0) ? 1 : 0;
+                    nf.mask[i] = m;
+                    next_alive += m;
+                }
+                if (next_alive == 0) {
+                    pc = ins.arg32;
+                } else {
+                    nf.saved_alive = alive_cnt;
+                    ++msp;
+                    alive_cnt = next_alive;
+                }
+            }
+            break;
+        }
+        case ROp::BlendPhi: {
+            if constexpr (USE_MASK) {
+                const uint16_t poff = ins.a;
+                const uint16_t pcnt = ins.b;
+                const MaskFrame& cf = mask_stk[msp];
+                const bool track_fp = (lsp > 0 && loop_stk[lsp - 1].check_fixed_pt);
+                if (pcnt == 1) {
+                    double* __restrict PD = regs + static_cast<size_t>(phis[poff].dst) * MAX_N;
+                    const double* __restrict PS = regs + static_cast<size_t>(phis[poff].src) * MAX_N;
+                    for (int i = 0; i < count; ++i) {
+                        if (cf.mask[i]) {
+                            if (track_fp && PS[i] != PD[i]) loop_stk[lsp - 1].changed[i] = 1;
+                            PD[i] = PS[i];
+                        }
+                    }
+                } else if (pcnt > 1) {
+                    double tmp[64];
+                    for (int i = 0; i < count; ++i) {
+                        if (!cf.mask[i]) continue;
+                        for (uint16_t k = 0; k < pcnt && k < 64; ++k) {
+                            tmp[k] = regs[static_cast<size_t>(phis[poff + k].src) * MAX_N + i];
+                        }
+                        for (uint16_t k = 0; k < pcnt && k < 64; ++k) {
+                            double& dr = regs[static_cast<size_t>(phis[poff + k].dst) * MAX_N + i];
+                            if (track_fp && tmp[k] != dr) loop_stk[lsp - 1].changed[i] = 1;
+                            dr = tmp[k];
+                        }
+                    }
+                }
+                alive_cnt = cf.saved_alive;
+                --msp;
+            }
+            break;
+        }
+        case ROp::IfElseBegin: {
+            if constexpr (USE_MASK) {
+                int t_alive = 0, f_alive = 0;
+                MaskFrame& tf = mask_stk[msp + 1];
+                ElseFrame& ef = else_stk[esp];
+                const MaskFrame& cf = mask_stk[msp];
+                for (int i = 0; i < count; ++i) {
+                    uint8_t mt = (cf.mask[i] && A[i] != 0.0) ? 1 : 0;
+                    uint8_t mf = (cf.mask[i] && !mt) ? 1 : 0;
+                    tf.mask[i] = mt;
+                    ef.mask[i] = mf;
+                    t_alive += mt;
+                    f_alive += mf;
+                }
+                ef.alive_cnt = f_alive;
+                ef.saved_alive = alive_cnt;
+                ++esp;
+                if (t_alive == 0) {
+                    pc = ins.arg32;
+                } else {
+                    tf.saved_alive = alive_cnt;
+                    ++msp;
+                    alive_cnt = t_alive;
+                }
+            }
+            break;
+        }
+        case ROp::IfElseMid: {
+            if constexpr (USE_MASK) {
+                const uint16_t poff = ins.a;
+                const uint16_t pcnt = ins.b;
+                const MaskFrame& cf = mask_stk[msp];
+                for (int i = 0; i < count; ++i) {
+                    if (!cf.mask[i]) continue;
+                    for (uint16_t k = 0; k < pcnt; ++k) {
+                        regs[static_cast<size_t>(phis[poff + k].dst) * MAX_N + i] =
+                            regs[static_cast<size_t>(phis[poff + k].src) * MAX_N + i];
+                    }
+                }
+                alive_cnt = cf.saved_alive;
+                --msp;
+            }
+            break;
+        }
+        case ROp::ElseStart: {
+            if constexpr (USE_MASK) {
+                const ElseFrame& ef = else_stk[--esp];
+                if (ef.alive_cnt == 0) {
+                    alive_cnt = ef.saved_alive;
+                    pc = ins.arg32;
+                } else {
+                    MaskFrame& nf = mask_stk[++msp];
+                    nf.saved_alive = ef.saved_alive;
+                    std::memcpy(nf.mask, ef.mask, static_cast<size_t>(count));
+                    alive_cnt = ef.alive_cnt;
+                }
+            }
+            break;
+        }
+        case ROp::LoopEnd: {
+            if constexpr (USE_MASK) {
+                const uint16_t poff = ins.a;
+                const uint16_t pcnt = ins.b;
+                if (pcnt > 0) {
+                    double tmp[64];
+                    for (int i = 0; i < count; ++i) {
+                        for (uint16_t k = 0; k < pcnt && k < 64; ++k) {
+                            tmp[k] = regs[static_cast<size_t>(phis[poff + k].src) * MAX_N + i];
+                        }
+                        for (uint16_t k = 0; k < pcnt && k < 64; ++k) {
+                            regs[static_cast<size_t>(phis[poff + k].dst) * MAX_N + i] = tmp[k];
+                        }
+                    }
+                }
+                LoopFrame& lf = loop_stk[lsp - 1];
+                if (lf.check_fixed_pt) {
+                    int kept = 0;
+                    MaskFrame& bf = mask_stk[msp];
+                    for (int i = 0; i < count; ++i) {
+                        bf.mask[i] = static_cast<uint8_t>(bf.mask[i] & lf.changed[i]);
+                        kept += bf.mask[i];
+                    }
+                    lf.loop_alive = kept;
+                    std::memset(lf.changed, 0, sizeof(lf.changed));
+                }
+                int32_t rem_after = lf.remaining - 1;
+                if (lf.meta_idx >= 0 && rem_after > 0 && lf.loop_alive > 0) {
+                    const auto& lm = fn.loop_metas[lf.meta_idx];
+                    ++lf.iter;
+                    MaskFrame& bf = mask_stk[msp];
+                    if (lf.iter == lf.next_ckpt) {
+                        for (int i = 0; i < count; ++i) {
+                            if (!bf.mask[i]) continue;
+                            for (uint8_t s = 0; s < lm.n_state; ++s)
+                                lf.saved_state[s][i] = regs[static_cast<size_t>(lm.state_regs[s]) * MAX_N + i];
+                            for (uint8_t a = 0; a < lm.n_acc; ++a)
+                                lf.saved_acc[a][i] = regs[static_cast<size_t>(lm.acc_regs[a]) * MAX_N + i];
+                        }
+                        lf.saved_iter = lf.iter;
+                        lf.next_ckpt <<= 1;
+                    } else if (lf.saved_iter > 0) {
+                        double p = static_cast<double>(lf.iter - lf.saved_iter);
+                        double drem = static_cast<double>(rem_after);
+                        int kept = 0;
+                        for (int i = 0; i < count; ++i) {
+                            if (!bf.mask[i]) continue;
+                            bool eq = true;
+                            for (uint8_t s = 0; s < lm.n_state; ++s) {
+                                if (regs[static_cast<size_t>(lm.state_regs[s]) * MAX_N + i] != lf.saved_state[s][i]) {
+                                    eq = false; break;
+                                }
+                            }
+                            if (eq) {
+                                bool qual = true;
+                                bool full_flags[2]{false, false};
+                                for (uint8_t a = 0; a < lm.n_acc; ++a) {
+                                    double da = regs[static_cast<size_t>(lm.acc_regs[a]) * MAX_N + i] - lf.saved_acc[a][i];
+                                    bool is_zero = (da == 0.0);
+                                    bool is_full = (da == p * lm.acc_step[a]);
+                                    full_flags[a] = is_full;
+                                    if (!is_zero && !is_full) { qual = false; break; }
+                                }
+                                if (qual) {
+                                    for (uint8_t a = 0; a < lm.n_acc; ++a) {
+                                        if (full_flags[a]) {
+                                            regs[static_cast<size_t>(lm.acc_regs[a]) * MAX_N + i] += drem * lm.acc_step[a];
+                                        }
+                                    }
+                                    bf.mask[i] = 0;
+                                    continue;
+                                }
+                            }
+                            ++kept;
+                        }
+                        lf.loop_alive = kept;
+                    }
+                }
+                if (--lf.remaining > 0 && lf.loop_alive > 0) {
+                    alive_cnt = lf.loop_alive;
+                    pc = lf.body_pc;
+                } else {
+                    if (lf.meta_idx >= 0) --msp;
+                    alive_cnt = lf.saved_alive;
+                    --lsp;
+                }
+            }
+            break;
+        }
+        case ROp::RunU32Span:
+            run_u32_span_portable<MAX_N>(fn.u32_spans[ins.arg32], regs, MAX_N, count);
+            break;
+        }
+    }
+
+    const int nout = fn.n;
+    const bool has_range = static_cast<int>(fn.range.size()) >= 2 * nout;
+    for (int i = 0; i < count; ++i) {
+        double* dst = out_interleaved + static_cast<size_t>(i) * static_cast<size_t>(nout);
+        for (int j = 0; j < nout; ++j) {
+            double val = regs[static_cast<size_t>(fn.reg_outputs[j]) * MAX_N + i];
+            if (!std::isfinite(val)) val = 0.0;
+            if (has_range) val = clamp_d(val, fn.range[2 * j], fn.range[2 * j + 1]);
+            dst[j] = val;
+        }
+    }
+}
+
 } // namespace
 
 void Function::eval(const double* in, double* out) const noexcept {
     constexpr double DEG2RAD = 3.14159265358979323846 / 180.0;
     constexpr double RAD2DEG = 180.0 / 3.14159265358979323846;
 
-    double clamped_in[16];
-    int mc = std::min(m, 16);
+    double clamped_in[32];
+    int mc = std::min(m, 32);
     for (int i = 0; i < mc; ++i) {
         clamped_in[i] = clamp_d(in[i], domain[2 * i], domain[2 * i + 1]);
     }
@@ -2490,8 +3331,8 @@ void Function::eval(const double* in, double* out) const noexcept {
             for (int j = 0; j < n; ++j) out[j] = 0.0;
             return;
         }
-        int i0[16], i1[16];
-        double f[16];
+        int i0[32], i1[32];
+        double f[32];
         for (int i = 0; i < mc; ++i) {
             double ei = interp_linear(clamped_in[i], domain[2 * i], domain[2 * i + 1],
                                       encode[2 * i], encode[2 * i + 1]);
@@ -2502,23 +3343,63 @@ void Function::eval(const double* in, double* out) const noexcept {
             i1[i] = hi;
             f[i] = ei - static_cast<double>(lo);
         }
-        int dims = std::min(mc, 8);
-        int corners = 1 << dims;
         for (int j = 0; j < n; ++j) out[j] = 0.0;
-        for (int mask = 0; mask < corners; ++mask) {
-            double w = 1.0;
-            size_t flat = 0;
-            size_t stride = 1;
-            for (int i = 0; i < dims; ++i) {
-                int coord = (mask & (1 << i)) ? i1[i] : i0[i];
-                w *= (mask & (1 << i)) ? f[i] : (1.0 - f[i]);
-                flat += static_cast<size_t>(coord) * stride;
-                stride *= static_cast<size_t>(size[i]);
+        if (mc <= 8) {
+            int corners = 1 << mc;
+            for (int mask = 0; mask < corners; ++mask) {
+                double w = 1.0;
+                size_t flat = 0;
+                size_t stride = 1;
+                for (int i = 0; i < mc; ++i) {
+                    int coord = (mask & (1 << i)) ? i1[i] : i0[i];
+                    w *= (mask & (1 << i)) ? f[i] : (1.0 - f[i]);
+                    flat += static_cast<size_t>(coord) * stride;
+                    stride *= static_cast<size_t>(size[i]);
+                }
+                if (w == 0.0) continue;
+                size_t base = flat * static_cast<size_t>(n);
+                if (base + static_cast<size_t>(n) <= samples.size()) {
+                    for (int j = 0; j < n; ++j) out[j] += w * samples[base + j];
+                }
             }
-            if (w == 0.0) continue;
-            size_t base = flat * static_cast<size_t>(n);
-            if (base + static_cast<size_t>(n) <= samples.size()) {
-                for (int j = 0; j < n; ++j) out[j] += w * samples[base + j];
+        } else {
+            // High-dimensional (mc > 8, e.g. 13-ink DeviceN): Kuhn simplex interpolation
+            // Evaluates only mc + 1 vertices instead of 2^mc, exact for all affine/linear functions!
+            size_t strides[32];
+            size_t st = 1;
+            size_t flat = 0;
+            int order[32];
+            for (int i = 0; i < mc; ++i) {
+                strides[i] = st;
+                flat += static_cast<size_t>(i0[i]) * st;
+                st *= static_cast<size_t>(size[i]);
+                order[i] = i;
+            }
+            // Sort dimensions by descending fractional coordinate f[i]
+            for (int a = 1; a < mc; ++a) {
+                int key = order[a];
+                int b = a - 1;
+                while (b >= 0 && f[order[b]] < f[key]) {
+                    order[b + 1] = order[b];
+                    --b;
+                }
+                order[b + 1] = key;
+            }
+            double prev_f = 1.0;
+            for (int k = 0; k <= mc; ++k) {
+                double cur_f = (k < mc) ? f[order[k]] : 0.0;
+                double w = prev_f - cur_f;
+                if (w > 0.0) {
+                    size_t base = flat * static_cast<size_t>(n);
+                    if (base + static_cast<size_t>(n) <= samples.size()) {
+                        for (int j = 0; j < n; ++j) out[j] += w * samples[base + j];
+                    }
+                }
+                if (k < mc) {
+                    int d = order[k];
+                    flat += static_cast<size_t>(i1[d] - i0[d]) * strides[d];
+                }
+                prev_f = cur_f;
             }
         }
         for (int j = 0; j < n; ++j) {
@@ -2532,9 +3413,16 @@ void Function::eval(const double* in, double* out) const noexcept {
     }
 
     case Type::PostScript: {
-        if (code.empty() && has_reg_ir && m == 2) {
-            eval_batch_2d(&clamped_in[0], &clamped_in[1], 1, out);
-            return;
+        if (code.empty() && has_reg_ir) {
+            if (m == 1) {
+                double dummy = 0.0;
+                eval_reg_ir_chunk_portable<1>(*this, &clamped_in[0], &dummy, 1, out);
+                return;
+            }
+            if (m == 2) {
+                eval_batch_2d(&clamped_in[0], &clamped_in[1], 1, out);
+                return;
+            }
         }
         constexpr int STACK_CAP = 512;
         double st[STACK_CAP];
@@ -2740,8 +3628,8 @@ void Function::eval(const double* in, double* out) const noexcept {
 
 void Function::eval_batch_2d(const double* xs, const double* ys, int count, double* out_interleaved) const {
     if (count <= 0) return;
-#if defined(__AVX2__)
     if (type == Type::PostScript && has_reg_ir && m == 2 && n <= 16) {
+#if defined(__AVX2__)
         if (!reg_has_branches && !u32_spans.empty()) {
             // Huge straight-line integer pipeline (e.g. Feistel / hashes): 2048-pixel L1 columnar chunks!
             constexpr int CHUNK = 2048;
@@ -2766,8 +3654,31 @@ void Function::eval_batch_2d(const double* xs, const double* ys, int count, doub
             }
             return;
         }
-    }
+#else
+        if (!reg_has_branches && !u32_spans.empty()) {
+            constexpr int CHUNK = 1024;
+            for (int off = 0; off < count; off += CHUNK) {
+                int c = std::min(CHUNK, count - off);
+                eval_reg_ir_chunk_portable<1024>(*this, xs + off, ys + off, c, out_interleaved + static_cast<size_t>(off) * n);
+            }
+            return;
+        } else if (!reg_has_branches) {
+            constexpr int CHUNK = 256;
+            for (int off = 0; off < count; off += CHUNK) {
+                int c = std::min(CHUNK, count - off);
+                eval_reg_ir_chunk_portable<256>(*this, xs + off, ys + off, c, out_interleaved + static_cast<size_t>(off) * n);
+            }
+            return;
+        } else {
+            constexpr int CHUNK = 128;
+            for (int off = 0; off < count; off += CHUNK) {
+                int c = std::min(CHUNK, count - off);
+                eval_reg_ir_chunk_portable<128>(*this, xs + off, ys + off, c, out_interleaved + static_cast<size_t>(off) * n);
+            }
+            return;
+        }
 #endif
+    }
     for (int i = 0; i < count; ++i) {
         double in[16]{};
         in[0] = xs[i];
@@ -2797,11 +3708,11 @@ std::shared_ptr<Function> parse_function(pdf::Document& doc, const pdf::PdfObj& 
         return nullptr;
     }
     fn->m = static_cast<int>(fn->domain.size() / 2);
-    if (fn->m <= 0 || fn->m > 16) return nullptr;
+    if (fn->m <= 0 || fn->m > 32) return nullptr;
     read_doubles("Range", fn->range);
     if (fn->range.size() >= 2 && !(fn->range.size() & 1)) {
         fn->n = static_cast<int>(fn->range.size() / 2);
-        if (fn->n > 16) return nullptr;
+        if (fn->n > 32) return nullptr;
     }
 
     if (ftype == 0) {
@@ -2812,7 +3723,7 @@ std::shared_ptr<Function> parse_function(pdf::Document& doc, const pdf::PdfObj& 
         uint64_t total_samples = 1;
         for (const auto& el : *sz.arr) {
             int s = static_cast<int>(doc.resolve(el).as_int(0));
-            if (s <= 0 || s > 65536) return nullptr;
+            if (s <= 0 || s > 4'000'000) return nullptr;
             fn->size.push_back(s);
             total_samples *= static_cast<uint64_t>(s);
             if (total_samples > 16'000'000ULL) return nullptr;
@@ -2825,7 +3736,7 @@ std::shared_ptr<Function> parse_function(pdf::Document& doc, const pdf::PdfObj& 
         }
         if (fn->range.size() < 2) return nullptr;
         fn->n = static_cast<int>(fn->range.size() / 2);
-        if (fn->n <= 0 || fn->n > 16) return nullptr;
+        if (fn->n <= 0 || fn->n > 32) return nullptr;
 
         if (!read_doubles("Encode", fn->encode) || static_cast<int>(fn->encode.size()) != 2 * fn->m) {
             fn->encode.resize(2 * fn->m);
@@ -2865,7 +3776,7 @@ std::shared_ptr<Function> parse_function(pdf::Document& doc, const pdf::PdfObj& 
         if (!read_doubles("C0", fn->c0)) fn->c0 = {0.0};
         if (!read_doubles("C1", fn->c1)) fn->c1 = {1.0};
         fn->n = static_cast<int>(std::min(fn->c0.size(), fn->c1.size()));
-        if (fn->n <= 0 || fn->n > 16) return nullptr;
+        if (fn->n <= 0 || fn->n > 32) return nullptr;
         return fn;
     } else if (ftype == 3) {
         fn->type = Function::Type::Stitching;
@@ -2877,7 +3788,7 @@ std::shared_ptr<Function> parse_function(pdf::Document& doc, const pdf::PdfObj& 
             fn->subs.push_back(std::move(sub));
         }
         fn->n = fn->subs[0]->n;
-        if (fn->n <= 0 || fn->n > 16) return nullptr;
+        if (fn->n <= 0 || fn->n > 32) return nullptr;
         read_doubles("Bounds", fn->bounds);
         read_doubles("Encode", fn->st_encode);
         if (fn->st_encode.size() < 2 * fn->subs.size()) return nullptr;
@@ -2887,7 +3798,7 @@ std::shared_ptr<Function> parse_function(pdf::Document& doc, const pdf::PdfObj& 
         fn->type = Function::Type::PostScript;
         if (fn->range.size() < 2) return nullptr;
         fn->n = static_cast<int>(fn->range.size() / 2);
-        if (fn->n <= 0 || fn->n > 16) return nullptr;
+        if (fn->n <= 0 || fn->n > 32) return nullptr;
 
         auto dec = doc.decode_stream(*obj.stream, false, 64ULL * 1024 * 1024);
         if (!dec.ok) return nullptr;

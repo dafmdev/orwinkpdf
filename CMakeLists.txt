@@ -1,7 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
-project(orwinkpdf VERSION 0.1.1 LANGUAGES CXX)
+project(orwinkpdf VERSION 0.2.0 LANGUAGES CXX)
 
-option(ORWINK_NATIVE "Optimize for host CPU (-march=native / -mcpu=native)" ON)
+option(ORWINK_NATIVE "Optimize for host CPU (-march=native / -mcpu=apple-m1)" ON)
+option(ORWINK_LTO "Enable Link-Time Optimization (IPO/LTO) in Release builds" ON)
 option(ORWINK_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
 find_package(Threads REQUIRED)
@@ -15,7 +16,10 @@ set(ORWINK_SOURCES
     src/comp.cpp
     src/crypt.cpp
     src/filters.cpp
+    src/pinflate.cpp
     src/font.cpp
+    src/font_tables.cpp
+    src/sysfont.cpp
     src/main.cpp
     src/pdf.cpp
     src/psfn.cpp
@@ -54,5 +58,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     if(ORWINK_SANITIZE)
         target_compile_options(orwinkpdf PRIVATE -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined)
         target_link_options(orwinkpdf PRIVATE -fsanitize=address,undefined)
+    elseif(ORWINK_LTO)
+        include(CheckIPOSupported)
+        check_ipo_supported(RESULT _ipo_ok OUTPUT _ipo_err)
+        if(_ipo_ok)
+            set_property(TARGET orwinkpdf PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+        endif()
     endif()
 endif()

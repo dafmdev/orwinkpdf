@@ -1,4 +1,5 @@
 #include "font.hpp"
+#include "sysfont.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -149,7 +150,7 @@ bool parse_truetype_tables(Font& f) {
         const uint8_t* t = d + 12 + i * 16;
         uint32_t off = u32be(t + 8);
         uint32_t len = u32be(t + 12);
-        if (off + len > sz) continue;
+        if (static_cast<uint64_t>(off) + static_cast<uint64_t>(len) > sz) continue;
         if (std::memcmp(t, "head", 4) == 0) head_off = off;
         else if (std::memcmp(t, "maxp", 4) == 0) maxp_off = off;
         else if (std::memcmp(t, "hhea", 4) == 0) hhea_off = off;
@@ -161,39 +162,43 @@ bool parse_truetype_tables(Font& f) {
         else if (std::memcmp(t, "CFF ", 4) == 0) { cff_off = off; cff_len = len; }
     }
 
-    if (head_off && head_off + 54 <= sz) {
+    if (head_off && static_cast<uint64_t>(head_off) + 54ULL <= sz) {
         f.tt_units_per_em = u16be(d + head_off + 18);
         if (f.tt_units_per_em <= 0) f.tt_units_per_em = 1000;
         f.tt_loca_fmt = s16be(d + head_off + 50);
     }
-    if (maxp_off && maxp_off + 6 <= sz) {
+    if (maxp_off && static_cast<uint64_t>(maxp_off) + 6ULL <= sz) {
         f.tt_num_glyphs = u16be(d + maxp_off + 4);
     }
-    if (hhea_off && hhea_off + 36 <= sz) {
+    if (hhea_off && static_cast<uint64_t>(hhea_off) + 36ULL <= sz) {
         f.tt_num_hmetrics = u16be(d + hhea_off + 34);
     }
 
     // Parse cmap table (formats 0, 4, 6, 12)
-    if (f.tt_cmap_off && f.tt_cmap_len >= 4) {
+    if (f.tt_cmap_off && f.tt_cmap_len >= 4 &&
+        static_cast<uint64_t>(f.tt_cmap_off) + static_cast<uint64_t>(f.tt_cmap_len) <= sz) {
         const uint8_t* cm = d + f.tt_cmap_off;
         uint16_t nsub = u16be(cm + 2);
         for (int i = 0; i < nsub && static_cast<size_t>(4 + (i + 1) * 8) <= f.tt_cmap_len; ++i) {
             uint16_t plat = u16be(cm + 4 + i * 8);
             uint16_t enc = u16be(cm + 6 + i * 8);
             uint32_t soff = u32be(cm + 8 + i * 8);
-            if (soff + 6 > f.tt_cmap_len) continue;
+            if (static_cast<uint64_t>(soff) + 6ULL > f.tt_cmap_len) continue;
             const uint8_t* sub = cm + soff;
             size_t srem = f.tt_cmap_len - soff;
             uint16_t fmt = u16be(sub);
 
             bool is_uni = (plat == 3 && (enc == 1 || enc == 10)) || plat == 0;
-            bool is_sym = (plat == 3 && enc == 0) || (plat == 1 && enc == 0);
+            bool is_sym = (plat == 3 && enc == 0);
+            bool is_mac = (plat == 1 && enc == 0);
 
             if (fmt == 0 && srem >= 262) {
                 for (uint16_t c = 0; c < 256; ++c) {
                     uint16_t g = sub[6 + c];
-                    if (is_sym && g) f.tt_sym_to_gid[c] = g;
-                    if (!f.tt_unicode_to_gid.contains(c) && g) f.tt_unicode_to_gid[c] = g;
+                    if (!g) continue;
+                    if (is_sym) f.tt_sym_to_gid[c] = g;
+                    else if (is_mac) f.tt_mac_to_gid[c] = g;
+                    if (c < 0x80 && !f.tt_unicode_to_gid.contains(c)) f.tt_unicode_to_gid[c] = g;
                 }
             } else if (fmt == 4 && srem >= 14) {
                 uint16_t seg_x2 = u16be(sub + 6);
@@ -203,13 +208,14 @@ bool parse_truetype_tables(Font& f) {
                     const uint8_t* start_c = end_c + seg_x2 + 2;
                     const uint8_t* id_delta = start_c + seg_x2;
                     const uint8_t* id_range = id_delta + seg_x2;
-                    for (int s = 0; s < segs; ++s) {
+                    size_t cmap_budget = 131072;
+                    for (int s = 0; s < segs && cmap_budget > 0; ++s) {
                         uint16_t ec = u16be(end_c + s * 2);
                         uint16_t sc = u16be(start_c + s * 2);
                         int16_t delta = s16be(id_delta + s * 2);
                         uint16_t roff = u16be(id_range + s * 2);
                         if (sc == 0xFFFF && ec == 0xFFFF) break;
-                        for (uint32_t c = sc; c <= ec; ++c) {
+                        for (uint32_t c = sc; c <= ec && cmap_budget > 0; ++c, --cmap_budget) {
                             uint16_t g = 0;
                             if (roff == 0) {
                                 g = static_cast<uint16_t>((c + delta) & 0xFFFF);
@@ -225,6 +231,8 @@ bool parse_truetype_tables(Font& f) {
                                 else if (is_sym) {
                                     f.tt_sym_to_gid[static_cast<uint16_t>(c & 0xFF)] = g;
                                     f.tt_sym_to_gid[static_cast<uint16_t>(c)] = g;
+                                } else if (is_mac) {
+                                    f.tt_mac_to_gid[static_cast<uint16_t>(c)] = g;
                                 }
                             }
                         }
@@ -238,17 +246,22 @@ bool parse_truetype_tables(Font& f) {
                     if (g) {
                         if (is_uni) f.tt_unicode_to_gid[first + k] = g;
                         else if (is_sym) f.tt_sym_to_gid[first + k] = g;
+                        else if (is_mac) f.tt_mac_to_gid[first + k] = g;
                     }
                 }
             } else if (fmt == 12 && srem >= 16) {
                 uint32_t ngroups = u32be(sub + 12);
-                for (uint32_t i_g = 0; i_g < ngroups && static_cast<size_t>(16 + (i_g + 1) * 12) <= srem; ++i_g) {
+                size_t cmap_budget = 131072;
+                for (uint32_t i_g = 0; i_g < ngroups && cmap_budget > 0 && static_cast<uint64_t>(16) + static_cast<uint64_t>(i_g + 1) * 12ULL <= srem; ++i_g) {
                     uint32_t sc = u32be(sub + 16 + i_g * 12);
                     uint32_t ec = u32be(sub + 20 + i_g * 12);
                     uint32_t sg = u32be(sub + 24 + i_g * 12);
-                    uint32_t lim = std::min(ec, sc + 65536u);
-                    for (uint32_t c = sc; c <= lim; ++c) {
-                        f.tt_unicode_to_gid[c] = static_cast<uint16_t>(sg + (c - sc));
+                    if (ec < sc) continue;
+                    uint64_t span = std::min<uint64_t>(static_cast<uint64_t>(ec) - static_cast<uint64_t>(sc), 65536ULL);
+                    for (uint64_t step = 0; step <= span && cmap_budget > 0; ++step) {
+                        uint32_t c = static_cast<uint32_t>(static_cast<uint64_t>(sc) + step);
+                        f.tt_unicode_to_gid[c] = static_cast<uint16_t>(sg + step);
+                        --cmap_budget;
                     }
                 }
             }
@@ -577,18 +590,27 @@ bool parse_cff_font(Font& f) {
     std::vector<CffDictEntry> top_dict;
     parse_cff_dict(d + top_idx[0].first, top_idx[0].second, top_dict);
 
+    auto dict_size = [&](double v, size_t& out) -> bool {
+        if (!std::isfinite(v) || v < 0.0 || v > static_cast<double>(sz)) return false;
+        out = static_cast<size_t>(v);
+        return true;
+    };
+
     size_t cs_off = 0, charset_off = 0, priv_sz = 0, priv_off = 0, fdarr_off = 0, fdsel_off = 0;
+    bool has_top_matrix = false;
     for (const auto& e : top_dict) {
         if (e.op == 0x0C1E) f.cff.is_cid = true; // ROS
         else if (e.op == 0x0C07 && e.vals.size() >= 6) {
             f.cff.font_matrix = {e.vals[0], e.vals[1], e.vals[2], e.vals[3], e.vals[4], e.vals[5]};
-        } else if (e.op == 15 && !e.vals.empty()) charset_off = static_cast<size_t>(e.vals[0]);
-        else if (e.op == 17 && !e.vals.empty()) cs_off = static_cast<size_t>(e.vals[0]);
+            has_top_matrix = true;
+        } else if (e.op == 15 && !e.vals.empty()) { (void)dict_size(e.vals[0], charset_off); }
+        else if (e.op == 17 && !e.vals.empty()) { (void)dict_size(e.vals[0], cs_off); }
         else if (e.op == 18 && e.vals.size() >= 2) {
-            priv_sz = static_cast<size_t>(e.vals[0]);
-            priv_off = static_cast<size_t>(e.vals[1]);
-        } else if (e.op == 0x0C24 && !e.vals.empty()) fdarr_off = static_cast<size_t>(e.vals[0]);
-        else if (e.op == 0x0C25 && !e.vals.empty()) fdsel_off = static_cast<size_t>(e.vals[0]);
+            if (!dict_size(e.vals[0], priv_sz) || !dict_size(e.vals[1], priv_off)) {
+                priv_sz = 0; priv_off = 0;
+            }
+        } else if (e.op == 0x0C24 && !e.vals.empty()) { (void)dict_size(e.vals[0], fdarr_off); }
+        else if (e.op == 0x0C25 && !e.vals.empty()) { (void)dict_size(e.vals[0], fdsel_off); }
     }
     if (cs_off == 0 || cs_off >= sz) return false;
     size_t cpos = cs_off;
@@ -596,13 +618,16 @@ bool parse_cff_font(Font& f) {
     size_t nglyphs = f.cff.charstrings.size();
 
     // Parse Private DICT for non-CID CFF
-    if (priv_off > 0 && priv_off + priv_sz <= sz) {
+    if (priv_off > 0 && priv_off <= sz && priv_sz <= sz - priv_off) {
         std::vector<CffDictEntry> pd;
         parse_cff_dict(d + priv_off, priv_sz, pd);
         for (const auto& e : pd) {
             if (e.op == 19 && !e.vals.empty()) {
-                size_t sp = priv_off + static_cast<size_t>(e.vals[0]);
-                if (sp < sz) read_cff_index(d, sz, sp, f.cff.lsubrs);
+                size_t sub_rel = 0;
+                if (dict_size(e.vals[0], sub_rel) && sub_rel < sz - priv_off) {
+                    size_t sp = priv_off + sub_rel;
+                    read_cff_index(d, sz, sp, f.cff.lsubrs);
+                }
             } else if (e.op == 20 && !e.vals.empty()) f.cff.default_width_x = e.vals[0];
             else if (e.op == 21 && !e.vals.empty()) f.cff.nominal_width_x = e.vals[0];
         }
@@ -612,22 +637,29 @@ bool parse_cff_font(Font& f) {
     if (f.cff.is_cid && fdarr_off > 0 && fdarr_off < sz) {
         std::vector<std::pair<size_t, size_t>> fd_idx;
         size_t fp = fdarr_off;
+        bool any_fd_matrix = false;
         if (read_cff_index(d, sz, fp, fd_idx)) {
             f.cff.fds.resize(fd_idx.size());
             for (size_t i = 0; i < fd_idx.size(); ++i) {
                 std::vector<CffDictEntry> fd;
                 parse_cff_dict(d + fd_idx[i].first, fd_idx[i].second, fd);
                 for (const auto& e : fd) {
-                    if (e.op == 18 && e.vals.size() >= 2) {
-                        size_t psz = static_cast<size_t>(e.vals[0]);
-                        size_t poff = static_cast<size_t>(e.vals[1]);
-                        if (poff + psz <= sz) {
+                    if (e.op == 0x0C07 && e.vals.size() >= 6) {
+                        f.cff.fds[i].font_matrix = {e.vals[0], e.vals[1], e.vals[2], e.vals[3], e.vals[4], e.vals[5]};
+                        any_fd_matrix = true;
+                    } else if (e.op == 18 && e.vals.size() >= 2) {
+                        size_t psz = 0, poff = 0;
+                        if (dict_size(e.vals[0], psz) && dict_size(e.vals[1], poff) &&
+                            poff <= sz && psz <= sz - poff) {
                             std::vector<CffDictEntry> pd;
                             parse_cff_dict(d + poff, psz, pd);
                             for (const auto& pe : pd) {
                                 if (pe.op == 19 && !pe.vals.empty()) {
-                                    size_t sp = poff + static_cast<size_t>(pe.vals[0]);
-                                    if (sp < sz) read_cff_index(d, sz, sp, f.cff.fds[i].lsubrs);
+                                    size_t sub_rel = 0;
+                                    if (dict_size(pe.vals[0], sub_rel) && sub_rel < sz - poff) {
+                                        size_t sp = poff + sub_rel;
+                                        read_cff_index(d, sz, sp, f.cff.fds[i].lsubrs);
+                                    }
                                 } else if (pe.op == 20 && !pe.vals.empty()) f.cff.fds[i].default_width_x = pe.vals[0];
                                 else if (pe.op == 21 && !pe.vals.empty()) f.cff.fds[i].nominal_width_x = pe.vals[0];
                             }
@@ -635,6 +667,11 @@ bool parse_cff_font(Font& f) {
                     }
                 }
             }
+        }
+        // Per CFF spec §18: when CID Top DICT omits FontMatrix and FDs specify their own,
+        // Top DICT matrix is identity so FD FontMatrix is not double-scaled by 0.001!
+        if (!has_top_matrix && any_fd_matrix) {
+            f.cff.font_matrix = Mat::identity();
         }
         if (fdsel_off > 0 && fdsel_off < sz) {
             uint8_t fmt = d[fdsel_off];
@@ -687,11 +724,14 @@ bool parse_cff_font(Font& f) {
 }
 
 // Execute Type 2 Charstring (CFF)
-void exec_type2_cs(const Font& f, uint16_t gid, raster::Path& out) {
+void exec_type2_cs(const Font& f, uint16_t gid, raster::Path& out, int seac_depth = 0) {
     if (!f.cff.parsed || gid >= f.cff.charstrings.size()) return;
     const auto* lsubrs = &f.cff.lsubrs;
+    Mat fm = f.cff.font_matrix;
     if (f.cff.is_cid && gid < f.cff.fd_select.size() && f.cff.fd_select[gid] < f.cff.fds.size()) {
-        lsubrs = &f.cff.fds[f.cff.fd_select[gid]].lsubrs;
+        const auto& fd = f.cff.fds[f.cff.fd_select[gid]];
+        lsubrs = &fd.lsubrs;
+        fm = fd.font_matrix.concat(f.cff.font_matrix);
     }
 
     auto bias = [](size_t n) -> int { return n < 1240 ? 107 : (n < 33900 ? 1131 : 32768); };
@@ -706,10 +746,10 @@ void exec_type2_cs(const Font& f, uint16_t gid, raster::Path& out) {
     int nhints = 0;
     int op_budget = 50000;
 
-    // Matrix maps CFF glyph units to 1000-unit PDF glyph space (multiply by 1000 * font_matrix)
-    Mat xm{f.cff.font_matrix.a * 1000.0, f.cff.font_matrix.b * 1000.0,
-           f.cff.font_matrix.c * 1000.0, f.cff.font_matrix.d * 1000.0,
-           f.cff.font_matrix.e * 1000.0, f.cff.font_matrix.f * 1000.0};
+    // Matrix maps CFF glyph units to 1000-unit PDF glyph space (multiply by 1000 * fm)
+    Mat xm{fm.a * 1000.0, fm.b * 1000.0,
+           fm.c * 1000.0, fm.d * 1000.0,
+           fm.e * 1000.0, fm.f * 1000.0};
 
     auto move = [&](double dx, double dy) {
         if (open) out.close();
@@ -854,7 +894,28 @@ void exec_type2_cs(const Font& f, uint16_t gid, raster::Path& out) {
                 }
             } else if (b == 11) { // return
                 return;
-            } else if (b == 14) { // endchar
+            } else if (b == 14) { // endchar (supports deprecated 4-arg seac form: [w] adx ady bchar achar endchar)
+                if (sp >= 4 && depth == 0 && seac_depth == 0) {
+                    int base_i = sp - 4;
+                    double adx = st[base_i], ady = st[base_i + 1];
+                    uint8_t bcode = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(st[base_i + 2]), 0, 255));
+                    uint8_t acode = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(st[base_i + 3]), 0, 255));
+                    std::string bname(standard_encoding_name(bcode));
+                    std::string aname(standard_encoding_name(acode));
+                    if (!bname.empty()) {
+                        if (auto it = f.cff.name_to_gid.find(bname); it != f.cff.name_to_gid.end() && it->second != gid) {
+                            exec_type2_cs(f, it->second, out, seac_depth + 1);
+                        }
+                    }
+                    if (!aname.empty()) {
+                        if (auto it = f.cff.name_to_gid.find(aname); it != f.cff.name_to_gid.end() && it->second != gid) {
+                            raster::Path acc;
+                            exec_type2_cs(f, it->second, acc, seac_depth + 1);
+                            Vec2 sh = xm.apply_vec(adx, ady);
+                            out.append(acc, Mat::translate(sh.x, sh.y));
+                        }
+                    }
+                }
                 if (open) out.close();
                 return;
             } else if (b == 12 && i < len) {
@@ -866,6 +927,18 @@ void exec_type2_cs(const Font& f, uint16_t gid, raster::Path& out) {
                 } else if (op2 == 34 && sp >= 7) { // hflex
                     curve(st[0], 0.0, st[1], st[2], st[3], 0.0);
                     curve(st[4], 0.0, st[5], -st[2], st[6], 0.0);
+                    sp = 0;
+                } else if (op2 == 36 && sp >= 9) { // hflex1
+                    curve(st[0], st[1], st[2], st[3], st[4], 0.0);
+                    curve(st[5], 0.0, st[6], st[7], st[8], -(st[1] + st[3] + st[7]));
+                    sp = 0;
+                } else if (op2 == 37 && sp >= 11) { // flex1
+                    double dx = st[0] + st[2] + st[4] + st[6] + st[8];
+                    double dy = st[1] + st[3] + st[5] + st[7] + st[9];
+                    double d6x = (std::abs(dx) > std::abs(dy)) ? st[10] : -dx;
+                    double d6y = (std::abs(dx) > std::abs(dy)) ? -dy : st[10];
+                    curve(st[0], st[1], st[2], st[3], st[4], st[5]);
+                    curve(st[6], st[7], st[8], st[9], d6x, d6y);
                     sp = 0;
                 } else {
                     sp = 0;
@@ -1019,7 +1092,7 @@ bool parse_type1_font(Font& f, std::span<const uint8_t> raw, int len1, int len2)
     return f.t1.parsed;
 }
 
-void exec_type1_cs(const Font& f, const std::string& gname, raster::Path& out) {
+void exec_type1_cs(const Font& f, const std::string& gname, raster::Path& out, int seac_depth = 0) {
     auto it = f.t1.charstrings.find(gname);
     if (it == f.t1.charstrings.end()) return;
 
@@ -1090,13 +1163,34 @@ void exec_type1_cs(const Font& f, const std::string& gname, raster::Path& out) {
             else if (b == 14) { if (open) out.close(); return; }
             else if (b == 12 && i < len) {
                 uint8_t op2 = p[i++];
-                if (op2 == 7 && sp >= 4) { cx = st[0]; cy = st[1]; sp = 0; } // sbw
+                if (op2 == 6 && sp >= 5 && depth == 0 && seac_depth == 0) { // seac: asb adx ady bchar achar
+                    double asb = st[0], adx = st[1], ady = st[2];
+                    uint8_t bcode = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(st[3]), 0, 255));
+                    uint8_t acode = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(st[4]), 0, 255));
+                    std::string bname(standard_encoding_name(bcode));
+                    std::string aname(standard_encoding_name(acode));
+                    if (!bname.empty() && bname != gname && f.t1.charstrings.contains(bname)) {
+                        exec_type1_cs(f, bname, out, seac_depth + 1);
+                    }
+                    if (!aname.empty() && aname != gname && f.t1.charstrings.contains(aname)) {
+                        raster::Path acc;
+                        exec_type1_cs(f, aname, acc, seac_depth + 1);
+                        Vec2 sh = xm.apply_vec(adx - asb, ady);
+                        out.append(acc, Mat::translate(sh.x, sh.y));
+                    }
+                    return;
+                } else if (op2 == 7 && sp >= 4) { cx = st[0]; cy = st[1]; sp = 0; } // sbw
                 else if (op2 == 12 && sp >= 2) { // div
                     double b_ = st[--sp], a_ = st[--sp];
                     st[sp++] = (b_ != 0.0) ? (a_ / b_) : 0.0;
                 } else if (op2 == 16 && sp >= 2) { // callothersubr
-                    int n = static_cast<int>(st[sp - 2]);
-                    sp = std::max(0, sp - 2 - n);
+                    double dn = st[sp - 2];
+                    if (!std::isfinite(dn) || dn < 0.0 || dn > static_cast<double>(sp - 2)) {
+                        sp = 0;
+                    } else {
+                        int n = static_cast<int>(dn);
+                        sp = std::max(0, sp - 2 - n);
+                    }
                 } else if (op2 == 17) { // pop (ignore)
                 } else if (op2 == 33 && sp >= 2) { cx = st[0]; cy = st[1]; sp = 0; } // setcurrentpoint
                 else sp = 0;
@@ -1207,35 +1301,7 @@ void add_stroke_seg(raster::Path& p, double x0, double y0, double x1, double y1,
 } // namespace
 
 uint32_t glyph_name_to_unicode(std::string_view name) noexcept {
-    if (name.size() == 1) return static_cast<uint8_t>(name[0]);
-    if (name.starts_with("uni") && name.size() == 7) {
-        uint32_t v = 0;
-        for (int i = 3; i < 7; ++i) {
-            char c = name[i];
-            int d = (c >= '0' && c <= '9') ? c - '0' : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : -1;
-            if (d < 0) return 0;
-            v = (v << 4) | d;
-        }
-        return v;
-    }
-    static const std::unordered_map<std::string_view, uint32_t> AGL = {
-        {"space", 0x20}, {"exclam", 0x21}, {"quotedbl", 0x22}, {"numbersign", 0x23}, {"dollar", 0x24},
-        {"percent", 0x25}, {"ampersand", 0x26}, {"quotesingle", 0x27}, {"parenleft", 0x28}, {"parenright", 0x29},
-        {"asterisk", 0x2A}, {"plus", 0x2B}, {"comma", 0x2C}, {"hyphen", 0x2D}, {"period", 0x2E}, {"slash", 0x2F},
-        {"zero", 0x30}, {"one", 0x31}, {"two", 0x32}, {"three", 0x33}, {"four", 0x34},
-        {"five", 0x35}, {"six", 0x36}, {"seven", 0x37}, {"eight", 0x38}, {"nine", 0x39},
-        {"colon", 0x3A}, {"semicolon", 0x3B}, {"less", 0x3C}, {"equal", 0x3D}, {"greater", 0x3E},
-        {"question", 0x3F}, {"at", 0x40}, {"bracketleft", 0x5B}, {"backslash", 0x5C}, {"bracketright", 0x5D},
-        {"asciicircum", 0x5E}, {"underscore", 0x5F}, {"grave", 0x60}, {"braceleft", 0x7B}, {"bar", 0x7C},
-        {"braceright", 0x7D}, {"asciitilde", 0x7E}, {"minus", 0x2212}, {"endash", 0x2013}, {"emdash", 0x2014},
-        {"bullet", 0x2022}, {"ellipsis", 0x2026}, {"quoteleft", 0x2018}, {"quoteright", 0x2019},
-        {"quotedblleft", 0x201C}, {"quotedblright", 0x201D}, {"Euro", 0x20AC},
-        {"aacute", 0xE1}, {"eacute", 0xE9}, {"iacute", 0xED}, {"oacute", 0xF3}, {"uacute", 0xFA},
-        {"ntilde", 0xF1}, {"Ntilde", 0xD1}, {"Aacute", 0xC1}, {"Eacute", 0xC9}, {"Iacute", 0xCD},
-        {"Oacute", 0xD3}, {"Uacute", 0xDA}, {"udieresis", 0xFC}, {"Udieresis", 0xDC}
-    };
-    if (auto it = AGL.find(name); it != AGL.end()) return it->second;
-    return 0;
+    return agl_name_to_unicode(name);
 }
 
 GlyphOutline builtin_glyph_for_unicode(uint32_t cp, bool monospace, bool bold) {
@@ -1354,7 +1420,24 @@ GlyphOutline builtin_glyph_for_unicode(uint32_t cp, bool monospace, bool bold) {
 
 std::vector<Font::DecodedChar> Font::decode_string(std::string_view s) const {
     std::vector<DecodedChar> out;
-    if (kind == Kind::Type0 && (identity_cmap || two_byte_codes)) {
+    if (kind == Kind::Type0 && utf16_cmap) {
+        for (size_t i = 0; i + 1 < s.size(); i += 2) {
+            uint32_t u1 = (static_cast<uint32_t>(static_cast<uint8_t>(s[i])) << 8) |
+                          static_cast<uint8_t>(s[i + 1]);
+            uint32_t cp = u1;
+            uint8_t blen = 2;
+            if (u1 >= 0xD800u && u1 <= 0xDBFFu && i + 3 < s.size()) {
+                uint32_t u2 = (static_cast<uint32_t>(static_cast<uint8_t>(s[i + 2])) << 8) |
+                              static_cast<uint8_t>(s[i + 3]);
+                if (u2 >= 0xDC00u && u2 <= 0xDFFFu) {
+                    cp = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
+                    i += 2;
+                    blen = 4;
+                }
+            }
+            out.push_back({u1, cp, blen});
+        }
+    } else if (kind == Kind::Type0 && (identity_cmap || two_byte_codes)) {
         for (size_t i = 0; i + 1 < s.size(); i += 2) {
             uint32_t code = (static_cast<uint32_t>(static_cast<uint8_t>(s[i])) << 8) |
                             static_cast<uint8_t>(s[i + 1]);
@@ -1362,27 +1445,27 @@ std::vector<Font::DecodedChar> Font::decode_string(std::string_view s) const {
             if (!identity_cmap) {
                 if (auto it = cmap_to_cid.find(code); it != cmap_to_cid.end()) cid = it->second;
             }
-            out.push_back({code, cid});
+            out.push_back({code, cid, 2});
         }
     } else if (kind == Kind::Type0 && !cmap_to_cid.empty()) {
         for (size_t i = 0; i < s.size(); ) {
             uint32_t c1 = static_cast<uint8_t>(s[i]);
             if (auto it = cmap_to_cid.find(c1); it != cmap_to_cid.end()) {
-                out.push_back({c1, it->second});
+                out.push_back({c1, it->second, 1});
                 ++i;
             } else if (i + 1 < s.size()) {
                 uint32_t c2 = (c1 << 8) | static_cast<uint8_t>(s[i + 1]);
                 auto it2 = cmap_to_cid.find(c2);
-                out.push_back({c2, it2 != cmap_to_cid.end() ? it2->second : c2});
+                out.push_back({c2, it2 != cmap_to_cid.end() ? it2->second : c2, 2});
                 i += 2;
             } else {
-                out.push_back({c1, c1});
+                out.push_back({c1, c1, 1});
                 ++i;
             }
         }
     } else {
         out.reserve(s.size());
-        for (unsigned char c : s) out.push_back({c, c});
+        for (unsigned char c : s) out.push_back({c, c, 1});
     }
     return out;
 }
@@ -1396,11 +1479,7 @@ double Font::get_width(uint32_t code, uint32_t cid) const noexcept {
     if (idx >= 0 && static_cast<size_t>(idx) < widths.size()) return widths[idx];
     if (kind == Kind::Standard14) {
         std::string gname = (code < 256) ? code_to_name[code] : std::string();
-        uint32_t cp = !gname.empty() ? glyph_name_to_unicode(gname) : code;
-        if (cp == 0) cp = code;
-        bool mono = base_font.contains("Courier");
-        bool bold = base_font.contains("Bold");
-        return builtin_glyph_for_unicode(cp, mono, bold).advance_x;
+        return standard14_width(base_font, code, gname);
     }
     return default_width;
 }
@@ -1421,8 +1500,20 @@ GlyphOutline Font::get_glyph(uint32_t code, uint32_t cid) const {
     if (!tt_data.empty() && tt_glyf_len > 0) {
         uint16_t gid = 0;
         if (kind == Kind::Type0) {
-            if (cid_to_gid_identity) gid = static_cast<uint16_t>(cid);
-            else if (cid < cid_to_gid.size()) gid = cid_to_gid[cid];
+            if (cid_to_gid_identity) {
+                if (utf16_cmap) {
+                    if (auto it = tt_unicode_to_gid.find(cid); it != tt_unicode_to_gid.end()) gid = it->second;
+                }
+                if (gid == 0) gid = static_cast<uint16_t>(cid);
+            } else if (cid < cid_to_gid.size()) {
+                gid = cid_to_gid[cid];
+            }
+        } else if (is_symbolic && !has_pdf_encoding) {
+            // ISO 32000 §9.6.6.4: symbolic TrueType without PDF /Encoding uses (3,0) or (1,0) cmap directly
+            if (auto it = tt_sym_to_gid.find(static_cast<uint16_t>(code)); it != tt_sym_to_gid.end()) gid = it->second;
+            else if (auto it2 = tt_sym_to_gid.find(static_cast<uint16_t>(0xF000 | code)); it2 != tt_sym_to_gid.end()) gid = it2->second;
+            else if (auto it3 = tt_mac_to_gid.find(static_cast<uint16_t>(code)); it3 != tt_mac_to_gid.end()) gid = it3->second;
+            else if (auto it4 = tt_unicode_to_gid.find(code); it4 != tt_unicode_to_gid.end()) gid = it4->second;
         } else {
             // ISO 32000 §9.6.6.4: for non-symbolic TrueType, cmap (3,1) Unicode takes priority over post names!
             if (!gname.empty()) {
@@ -1438,6 +1529,7 @@ GlyphOutline Font::get_glyph(uint32_t code, uint32_t cid) const {
                 if (auto it = tt_sym_to_gid.find(static_cast<uint16_t>(code)); it != tt_sym_to_gid.end()) gid = it->second;
                 else if (auto it2 = tt_sym_to_gid.find(static_cast<uint16_t>(0xF000 | code)); it2 != tt_sym_to_gid.end()) gid = it2->second;
                 else if (auto it3 = tt_unicode_to_gid.find(code); it3 != tt_unicode_to_gid.end()) gid = it3->second;
+                else if (auto it4 = tt_mac_to_gid.find(static_cast<uint16_t>(code)); it4 != tt_mac_to_gid.end()) gid = it4->second;
             }
             if (gid == 0) {
                 if (auto it = tounicode.find(code); it != tounicode.end()) {
@@ -1480,12 +1572,33 @@ GlyphOutline Font::get_glyph(uint32_t code, uint32_t cid) const {
         }
     }
 
-    // 4. Built-in Standard 14 fallback
+    // 4. Lazy mmap System Font Engine (macOS & Linux .ttf/.ttc + cmap-only Unicode fallback + synthetic diacritics)
     uint32_t cp = 0;
     if (auto it = tounicode.find(code); it != tounicode.end()) cp = it->second;
+    else if (utf16_cmap) cp = cid;
     else if (!gname.empty()) cp = glyph_name_to_unicode(gname);
-    if (cp == 0) cp = code;
+    if (cp == 0) cp = (kind == Kind::Type0 && cid > 0x7Fu) ? cid : code;
 
+    if (cp != 0) {
+        auto sr = lookup_system_glyph(base_font, cp, vertical);
+        if (sr.found) {
+            if (widths.empty() && cid_widths.empty() && !is_standard14_name(base_font)) {
+                out.advance_x = sr.advance_x;
+                out.path = std::move(sr.path);
+            } else if (sr.advance_x > 1.0 && out.advance_x > 1.0 &&
+                       std::abs(sr.advance_x - out.advance_x) > 0.04 * out.advance_x) {
+                // Fit substitute glyph horizontally to exact PDF/Standard-14 advance metric (clamped to avoid distortion)
+                double sx = std::clamp(out.advance_x / sr.advance_x, 0.5, 2.0);
+                out.path.append(sr.path, Mat::scale(sx, 1.0));
+            } else {
+                out.path = std::move(sr.path);
+            }
+            out.valid = true;
+            return out;
+        }
+    }
+
+    // 5. Built-in vector stick-figure fallback (only if system lacks all fonts for cp)
     bool mono = (base_font.contains("Courier"));
     bool bold = (base_font.contains("Bold"));
     auto bg = builtin_glyph_for_unicode(cp, mono, bold);
@@ -1498,19 +1611,53 @@ std::shared_ptr<Font> parse_font(pdf::Document& doc, const pdf::PdfObj& font_obj
     if (!obj.is_dict()) return nullptr;
 
     auto f = std::make_shared<Font>();
-    init_winansi_encoding(f->code_to_name);
-
     pdf::PdfObj sub = doc.dict_get_resolved(obj, "Subtype");
     std::string subtype = sub.is_name() ? sub.sval : "";
     pdf::PdfObj bf = doc.dict_get_resolved(obj, "BaseFont");
     if (bf.is_name()) f->base_font = bf.sval;
 
+    // Default built-in encoding per ISO 32000-1 §9.6.6
+    if (f->base_font == "Symbol" || f->base_font.ends_with("+Symbol")) {
+        init_symbol_encoding(f->code_to_name);
+    } else if (f->base_font == "ZapfDingbats" || f->base_font.ends_with("+ZapfDingbats")) {
+        init_zapfdingbats_encoding(f->code_to_name);
+    } else if (subtype == "Type1" || subtype == "MMType1") {
+        init_standard_encoding(f->code_to_name);
+    } else {
+        init_winansi_encoding(f->code_to_name);
+    }
+
+    auto apply_named_encoding = [&](std::string_view nm) {
+        if (nm == "WinAnsiEncoding") init_winansi_encoding(f->code_to_name);
+        else if (nm == "MacRomanEncoding") init_macroman_encoding(f->code_to_name);
+        else if (nm == "StandardEncoding") init_standard_encoding(f->code_to_name);
+        else if (nm == "Identity-H") { f->identity_cmap = true; f->two_byte_codes = true; }
+        else if (nm == "Identity-V") { f->identity_cmap = true; f->two_byte_codes = true; f->vertical = true; }
+        else if (nm.contains("UTF16") || nm.contains("UCS2")) {
+            f->utf16_cmap = true;
+            f->two_byte_codes = true;
+            if (nm.ends_with("-V")) f->vertical = true;
+        } else if (nm.ends_with("-H") || nm.ends_with("-V")) {
+            f->two_byte_codes = true;
+            if (nm.ends_with("-V")) f->vertical = true;
+        }
+    };
+
     // Parse /Encoding (Name or Dict with /BaseEncoding and /Differences)
     pdf::PdfObj enc = doc.dict_get_resolved(obj, "Encoding");
+    bool has_base_encoding = false;
+    bool has_diff_slot[256]{};
     if (enc.is_name()) {
-        if (enc.sval == "Identity-H") { f->identity_cmap = true; f->two_byte_codes = true; }
-        else if (enc.sval == "Identity-V") { f->identity_cmap = true; f->two_byte_codes = true; f->vertical = true; }
+        f->has_pdf_encoding = true;
+        has_base_encoding = true;
+        apply_named_encoding(enc.sval);
     } else if (enc.is_dict()) {
+        f->has_pdf_encoding = true;
+        pdf::PdfObj base_enc = doc.dict_get_resolved(enc, "BaseEncoding");
+        if (base_enc.is_name()) {
+            has_base_encoding = true;
+            apply_named_encoding(base_enc.sval);
+        }
         pdf::PdfObj diffs = doc.dict_get_resolved(enc, "Differences");
         if (diffs.is_array()) {
             int cur_code = 0;
@@ -1518,11 +1665,13 @@ std::shared_ptr<Font> parse_font(pdf::Document& doc, const pdf::PdfObj& font_obj
                 pdf::PdfObj rel = doc.resolve(el);
                 if (rel.is_int()) cur_code = static_cast<int>(rel.ival);
                 else if (rel.is_name() && cur_code >= 0 && cur_code < 256) {
+                    has_diff_slot[cur_code] = true;
                     f->code_to_name[cur_code++] = rel.sval;
                 }
             }
         }
     } else if (enc.is_stream()) {
+        f->has_pdf_encoding = true;
         // Custom CMap stream
         auto dec = doc.decode_stream(*enc.stream, false, 16ULL * 1024 * 1024);
         if (dec.ok) {
@@ -1569,6 +1718,8 @@ std::shared_ptr<Font> parse_font(pdf::Document& doc, const pdf::PdfObj& font_obj
     // Helper to load embedded font program from a /FontDescriptor
     auto load_descriptor = [&](const pdf::PdfObj& desc) {
         if (!desc.is_dict()) return;
+        int64_t flags = doc.dict_get_resolved(desc, "Flags").as_int(0);
+        if (flags & 4) f->is_symbolic = true;
         double mw = doc.dict_get_resolved(desc, "MissingWidth").as_num(0.0);
         if (mw > 0.0) f->default_width = mw;
 
@@ -1634,9 +1785,12 @@ std::shared_ptr<Font> parse_font(pdf::Document& doc, const pdf::PdfObj& font_obj
                         } else if (i < w_arr.arr->size()) {
                             int64_t c1 = nxt.as_int(c0);
                             double wv = doc.resolve((*w_arr.arr)[i++]).as_num(dw);
-                            if (c1 >= c0 && static_cast<uint64_t>(c1) - static_cast<uint64_t>(c0) < 65536ULL) {
-                                for (int64_t c = c0; c <= c1 && w_budget-- > 0; ++c) {
-                                    f->cid_widths[static_cast<uint32_t>(c)] = wv;
+                            if (c1 >= c0) {
+                                uint64_t span = static_cast<uint64_t>(c1) - static_cast<uint64_t>(c0);
+                                if (span < 65536ULL) {
+                                    for (uint64_t step = 0; step <= span && w_budget-- > 0; ++step) {
+                                        f->cid_widths[static_cast<uint32_t>(static_cast<uint64_t>(c0) + step)] = wv;
+                                    }
                                 }
                             }
                         }
@@ -1652,11 +1806,12 @@ std::shared_ptr<Font> parse_font(pdf::Document& doc, const pdf::PdfObj& font_obj
                 pdf::PdfObj w2_arr = doc.dict_get_resolved(cidfont, "W2");
                 if (w2_arr.is_array()) {
                     size_t i = 0;
-                    while (i + 1 < w2_arr.arr->size()) {
+                    int w2_budget = 131072;
+                    while (i + 1 < w2_arr.arr->size() && w2_budget > 0) {
                         int64_t c0 = doc.resolve((*w2_arr.arr)[i++]).as_int(0);
                         pdf::PdfObj nxt = doc.resolve((*w2_arr.arr)[i++]);
                         if (nxt.is_array()) {
-                            for (size_t k = 0; k + 2 < nxt.arr->size(); k += 3) {
+                            for (size_t k = 0; k + 2 < nxt.arr->size() && w2_budget-- > 0; k += 3) {
                                 f->cid_vmetrics[static_cast<uint32_t>(c0 + k / 3)] = {
                                     doc.resolve((*nxt.arr)[k]).as_num(-1000.0),
                                     doc.resolve((*nxt.arr)[k + 1]).as_num(500.0),
@@ -1668,8 +1823,13 @@ std::shared_ptr<Font> parse_font(pdf::Document& doc, const pdf::PdfObj& font_obj
                             double w1y = doc.resolve((*w2_arr.arr)[i++]).as_num(-1000.0);
                             double vx = doc.resolve((*w2_arr.arr)[i++]).as_num(500.0);
                             double vy = doc.resolve((*w2_arr.arr)[i++]).as_num(880.0);
-                            if (c1 >= c0 && static_cast<uint64_t>(c1) - static_cast<uint64_t>(c0) < 65536ULL) {
-                                for (int64_t c = c0; c <= c1; ++c) f->cid_vmetrics[static_cast<uint32_t>(c)] = {w1y, vx, vy};
+                            if (c1 >= c0) {
+                                uint64_t span = static_cast<uint64_t>(c1) - static_cast<uint64_t>(c0);
+                                if (span < 65536ULL) {
+                                    for (uint64_t step = 0; step <= span && w2_budget-- > 0; ++step) {
+                                        f->cid_vmetrics[static_cast<uint32_t>(static_cast<uint64_t>(c0) + step)] = {w1y, vx, vy};
+                                    }
+                                }
                             }
                         }
                     }
@@ -1695,8 +1855,18 @@ std::shared_ptr<Font> parse_font(pdf::Document& doc, const pdf::PdfObj& font_obj
         load_descriptor(doc.dict_get_resolved(obj, "FontDescriptor"));
         if (!f->tt_data.empty() && f->tt_glyf_len > 0) f->kind = Font::Kind::TrueType;
         else if (f->cff.parsed) f->kind = Font::Kind::CFF;
-        else if (f->t1.parsed) f->kind = Font::Kind::Type1;
-        else f->kind = Font::Kind::Standard14;
+        else if (f->t1.parsed) {
+            f->kind = Font::Kind::Type1;
+            // ISO 32000 §9.6.6.2: when PDF has no /BaseEncoding, use the embedded Type 1
+            // font program's built-in /Encoding (preserving any explicit /Differences on top).
+            if (!has_base_encoding) {
+                for (int c = 0; c < 256; ++c) {
+                    if (!has_diff_slot[c] && !f->t1.encoding[c].empty()) {
+                        f->code_to_name[c] = f->t1.encoding[c];
+                    }
+                }
+            }
+        } else f->kind = Font::Kind::Standard14;
     }
 
     return f;

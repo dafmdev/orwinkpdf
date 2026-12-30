@@ -1,4 +1,5 @@
 #include "render.hpp"
+#include "pinflate.hpp"
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
@@ -17,14 +18,21 @@ struct PatternRef {
     bool active = false;
 };
 
+struct PendingSoftMask {
+    pdf::PdfObj sm_dict;
+    Mat ctm;
+    int depth = 0;
+};
+
 struct GState {
     Mat ctm = Mat::identity();
     comp::ClipState clip;
+    uint64_t last_clip_sig = 0; // Exact idempotence cache: A ∩ A == A (defeats recortes_curvos / recortes_texto!)
 
     std::shared_ptr<color::ColorSpace> fill_cs = color::make_device_gray();
     std::shared_ptr<color::ColorSpace> stroke_cs = color::make_device_gray();
-    double fill_comps[16]{0.0};
-    double stroke_comps[16]{0.0};
+    double fill_comps[32]{0.0};
+    double stroke_comps[32]{0.0};
     PatternRef fill_pat;
     PatternRef stroke_pat;
 
@@ -33,6 +41,7 @@ struct GState {
     comp::BlendMode blend_mode = comp::BlendMode::Normal;
     bool alpha_is_shape = false;
     std::shared_ptr<comp::SoftMask> smask;
+    std::shared_ptr<PendingSoftMask> pending_smask;
 
     raster::StrokeStyle stroke;
 
@@ -69,9 +78,9 @@ struct GState {
 struct MipPyramid {
     int base_w = 0, base_h = 0;
     std::vector<int> w, h;
-    std::vector<std::vector<PremulRGBA>> levels;
+    std::vector<PixelVec> levels;
 
-    void build(int bw, int bh, std::vector<PremulRGBA>&& base_px) {
+    void build(int bw, int bh, PixelVec&& base_px) {
         base_w = bw; base_h = bh;
         w.clear(); h.clear(); levels.clear();
         w.push_back(bw); h.push_back(bh);
@@ -81,7 +90,7 @@ struct MipPyramid {
             int nw = std::max(1, cw / 2);
             int nh = std::max(1, ch / 2);
             const auto& prev = levels.back();
-            std::vector<PremulRGBA> next(static_cast<size_t>(nw) * nh);
+            PixelVec next(static_cast<size_t>(nw) * nh);
             for (int y = 0; y < nh; ++y) {
                 int y0 = std::min(ch - 1, y * 2);
                 int y1 = std::min(ch - 1, y * 2 + 1);
@@ -182,6 +191,27 @@ struct FormPyrEntry {
     MipPyramid pyr;
 };
 
+struct FormBitmapEntry {
+    int width = 0;
+    int height = 0;
+    int off_x = 0; // relative to floor(full_ctm.e)
+    int off_y = 0; // relative to floor(full_ctm.f)
+    PixelVec pixels;
+    // Tight non-zero-alpha span [x0, x1) per row -> skips empty interiors (e.g. page borders!)
+    std::vector<int> row_x0;
+    std::vector<int> row_x1;
+};
+
+struct CachedImageEntry {
+    int width = 0;
+    int height = 0;
+    int actual_nc = 0;
+    int actual_bpc = 8;
+    bool jpeg_cmyk_ycck = false;
+    bool is_jpx = false;
+    std::vector<uint8_t> pixels;
+};
+
 struct PatTileEntry {
     double ax = 0, ay = 0;
     Rect bbox;
@@ -197,8 +227,23 @@ struct RenderCache {
     std::unordered_map<int, std::shared_ptr<std::vector<uint8_t>>> pat_stream_cache;
     std::unordered_map<int, int> form_use_count;
     std::unordered_map<uint64_t, std::shared_ptr<FormPyrEntry>> form_pyramids;
+    std::unordered_map<uint64_t, std::shared_ptr<FormBitmapEntry>> form_bitmaps;
+    std::unordered_map<uint64_t, std::shared_ptr<CachedImageEntry>> image_cache;
+    std::unordered_map<uint64_t, font::GlyphOutline> glyph_cache;
     std::unordered_map<int, PremulRGBA> pat_avg_cache;
     std::unordered_map<int, std::shared_ptr<PatTileEntry>> pat_tile_cache;
+    std::unordered_map<uint64_t, std::shared_ptr<comp::SoftMask>> smask_cache;
+    size_t heavy_cache_bytes = 0;
+
+    void enforce_memory_epoch() {
+        constexpr size_t MAX_EPOCH_BYTES = 96ULL * 1024 * 1024;
+        if (heavy_cache_bytes > MAX_EPOCH_BYTES) {
+            form_bitmaps.clear();
+            image_cache.clear();
+            smask_cache.clear();
+            heavy_cache_bytes = 0;
+        }
+    }
 };
 
 class Interpreter {
@@ -217,6 +262,7 @@ public:
     void render_annotations(const pdf::PdfObj& page_obj);
     void flush_clip_chain();
     void flush_micro_dash();
+    void flush_pending_fills();
 
     GState gs_;
     bool type3_colored_ = true; // Set by d0/d1 in Type 3 CharProcs
@@ -235,7 +281,28 @@ private:
         raster::FillRule rule = raster::FillRule::NonZero;
         RGBA fill_color{};
         bool has_fill = false;
+        uint64_t sig = 0;
     };
+
+    static uint64_t hash_clip_path(const raster::Path& p, const Mat& m, raster::FillRule rule) noexcept {
+        if (p.verbs.empty() || p.verbs.size() > 2048) return 0;
+        uint64_t h = 0xcbf29ce484222325ULL ^ static_cast<uint64_t>(rule);
+        auto mix = [&](uint64_t v) noexcept {
+            h ^= v;
+            h *= 0x100000001b3ULL;
+        };
+        auto mix_d = [&](double d) noexcept {
+            uint64_t bits = 0;
+            if (d == 0.0) d = 0.0; // normalize -0.0
+            std::memcpy(&bits, &d, 8);
+            mix(bits);
+        };
+        mix_d(m.a); mix_d(m.b); mix_d(m.c); mix_d(m.d); mix_d(m.e); mix_d(m.f);
+        mix(p.verbs.size());
+        for (raster::Path::Verb v : p.verbs) mix(static_cast<uint64_t>(v));
+        for (const Vec2& pt : p.pts) { mix_d(pt.x); mix_d(pt.y); }
+        return h == 0 ? 1ULL : h;
+    }
 
     void exec_op(std::string_view op, std::vector<pdf::PdfObj>& ops, const pdf::PdfObj& resources,
                  const uint8_t* data, size_t size, size_t& pos, int depth);
@@ -248,7 +315,16 @@ private:
     void paint_pattern(const PatternRef& pref, const raster::CoverageMask& cov,
                        const RGBA& uncolored_rgba, float alpha_mul, int depth);
     void apply_extgstate(const pdf::PdfObj& gs_dict, const pdf::PdfObj& resources, int depth);
-    std::shared_ptr<comp::SoftMask> build_softmask(const pdf::PdfObj& sm_dict, int depth);
+    std::shared_ptr<comp::SoftMask> build_softmask(const pdf::PdfObj& sm_dict, const Mat& sm_ctm, int depth);
+    bool has_smask() const noexcept { return gs_.smask || gs_.pending_smask; }
+    const comp::SoftMask* get_smask() {
+        if (!gs_.smask && gs_.pending_smask) {
+            auto p = gs_.pending_smask;
+            gs_.pending_smask.reset();
+            gs_.smask = build_softmask(p->sm_dict, p->ctm, p->depth);
+        }
+        return gs_.smask.get();
+    }
     void draw_form_xobject(const pdf::PdfObj& form_obj, const pdf::PdfObj& parent_res, int depth);
     void draw_image_xobject(const pdf::PdfObj& img_obj, const pdf::PdfObj& resources, bool is_inline = false,
                             std::span<const uint8_t> inline_raw = {});
@@ -275,6 +351,16 @@ private:
     std::vector<ClipFillStep> clip_chain_;
     int deferred_q_depth_ = 0;
     uint64_t local_ops_ = 0;
+
+    // Parallel batcher for consecutive Normal-blend solid fills (pergamino rosettes, CAD/vector pages, 4K zoom!)
+    struct PendingFill {
+        raster::Path path;
+        Mat ctm;
+        raster::FillRule rule = raster::FillRule::NonZero;
+        RGBA color{};
+    };
+    std::vector<PendingFill> pending_fills_;
+    std::string last_tf_name_;
 
     // Unified non-conflating coverage accumulator for consecutive opaque same-color micro-dashed strokes (guiones!)
     struct MicroDashBatch {
@@ -334,9 +420,9 @@ std::shared_ptr<font::Font> Interpreter::get_font_cached(const pdf::PdfObj& font
 std::shared_ptr<color::ColorSpace> Interpreter::get_cs_cached(const pdf::PdfObj& cs_ref, const pdf::PdfObj& resources) {
     if (cs_ref.is_name()) {
         const std::string& nm = cs_ref.sval;
-        if (nm == "DeviceGray" || nm == "G") return color::make_device_gray();
-        if (nm == "DeviceRGB" || nm == "RGB") return color::make_device_rgb();
-        if (nm == "DeviceCMYK" || nm == "CMYK") return color::make_device_cmyk();
+        if (nm == "DeviceGray") return color::make_device_gray();
+        if (nm == "DeviceRGB") return color::make_device_rgb();
+        if (nm == "DeviceCMYK") return color::make_device_cmyk();
         if (resources.is_dict()) {
             std::string ckey = std::to_string(reinterpret_cast<uintptr_t>(resources.dict.get())) + ":" + nm;
             if (auto it = cache_->cs_name_cache.find(ckey); it != cache_->cs_name_cache.end()) return it->second;
@@ -389,7 +475,7 @@ bool Interpreter::prepare_fast_dot() {
     if (!gs_.stroke.dash_array.empty()) return false;
     if (gs_.stroke_cs->kind == color::ColorSpace::Kind::Pattern) return false;
     if (gs_.stroke_cs->kind == color::ColorSpace::Kind::Separation && gs_.stroke_cs->sep_name == "None") return false;
-    if (gs_.blend_mode != comp::BlendMode::Normal || gs_.smask || surf_->knockout || (in_type3_ && !type3_colored_)) return false;
+    if (gs_.blend_mode != comp::BlendMode::Normal || has_smask() || surf_->knockout || (in_type3_ && !type3_colored_)) return false;
 
     double sx2 = gs_.ctm.a * gs_.ctm.a + gs_.ctm.b * gs_.ctm.b;
     double sy2 = gs_.ctm.c * gs_.ctm.c + gs_.ctm.d * gs_.ctm.d;
@@ -544,8 +630,72 @@ inline bool Interpreter::draw_fast_micro_rect(double rx, double ry, double rw, d
     return true;
 }
 
+void Interpreter::flush_pending_fills() {
+    if (pending_fills_.empty()) return;
+    const size_t n = pending_fills_.size();
+    const int W = surf_->width, H = surf_->height;
+    const Rect clip_bb = gs_.clip.bbox;
+
+    if (n == 1) {
+        const auto& pf = pending_fills_[0];
+        raster::CoverageMask cov;
+        raster::rasterize_fill(pf.path, pf.ctm, pf.rule, W, H, clip_bb, cov);
+        if (!cov.empty()) {
+            comp::composite_solid(*surf_, cov, pf.color, comp::BlendMode::Normal, gs_.clip, nullptr);
+        }
+        pending_fills_.clear();
+        return;
+    }
+
+    // Parallel rasterization of all N independent fills across ThreadPool!
+    std::vector<raster::CoverageMask> masks(n);
+    ThreadPool::global().parallel_for(n, [&](size_t i) {
+        raster::rasterize_fill(pending_fills_[i].path, pending_fills_[i].ctm, pending_fills_[i].rule,
+                               W, H, clip_bb, masks[i]);
+    });
+
+    // For large canvases (e.g. 4K zoom!), composite in exact painter's order in parallel horizontal row bands!
+    if (static_cast<int64_t>(W) * static_cast<int64_t>(H) >= 1'000'000LL && !gs_.clip.has_mask &&
+        surf_->shape.empty() && surf_->galpha.empty() && !surf_->knockout) {
+        constexpr int BAND_H = 64;
+        const int nbands = (H + BAND_H - 1) / BAND_H;
+        std::vector<PremulRGBA> pcols(n);
+        for (size_t i = 0; i < n; ++i) pcols[i] = PremulRGBA::from_straight(pending_fills_[i].color);
+        ThreadPool::global().parallel_for(static_cast<size_t>(nbands), [&](size_t bi) {
+            int ry0 = static_cast<int>(bi) * BAND_H;
+            int ry1 = std::min(H, ry0 + BAND_H);
+            for (size_t i = 0; i < n; ++i) {
+                const auto& m = masks[i];
+                if (m.empty() || m.y1 <= ry0 || m.y0 >= ry1) continue;
+                int y0 = std::max(ry0, m.y0);
+                int y1 = std::min(ry1, m.y1);
+                int x0 = std::max(0, m.x0);
+                int x1 = std::min(W, m.x1);
+                if (x0 >= x1) continue;
+                int mw = m.width();
+                int len = x1 - x0;
+                const PremulRGBA ps = pcols[i];
+                for (int y = y0; y < y1; ++y) {
+                    PremulRGBA* dst = surf_->pixels.data() + static_cast<size_t>(y) * W + x0;
+                    const float* cov = m.cov.data() + static_cast<size_t>(y - m.y0) * mw + (x0 - m.x0);
+                    simd::blend_solid_over_span(dst, cov, len, ps);
+                }
+            }
+        });
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            if (!masks[i].empty()) {
+                comp::composite_solid(*surf_, masks[i], pending_fills_[i].color,
+                                      comp::BlendMode::Normal, gs_.clip, nullptr);
+            }
+        }
+    }
+    pending_fills_.clear();
+}
+
 void Interpreter::fill_coverage(const raster::CoverageMask& cov, bool is_stroke, float alpha_mul,
                                 const pdf::PdfObj& resources, int depth) {
+    if (!pending_fills_.empty()) flush_pending_fills();
     if (mdash_.active) flush_micro_dash();
     if (cov.empty() || gs_.clip.empty) return;
     const auto& cs = is_stroke ? gs_.stroke_cs : gs_.fill_cs;
@@ -554,12 +704,13 @@ void Interpreter::fill_coverage(const raster::CoverageMask& cov, bool is_stroke,
     if (in_type3_ && !type3_colored_) {
         RGBA c = type3_color_;
         c.a *= alpha_mul;
-        comp::composite_solid(*surf_, cov, c, gs_.blend_mode, gs_.clip, gs_.smask.get());
+        comp::composite_solid(*surf_, cov, c, gs_.blend_mode, gs_.clip, get_smask());
         return;
     }
 
-    if (cs->kind == color::ColorSpace::Kind::Separation && cs->sep_name == "None") {
-        return; // ISO 32000 §8.6.6.4: /Separation /None produces no marks!
+    if ((cs->kind == color::ColorSpace::Kind::Separation || cs->kind == color::ColorSpace::Kind::DeviceN) &&
+        cs->sep_name == "None") {
+        return; // ISO 32000 §8.6.6.4/5: /Separation /None & all-/None /DeviceN produce no marks!
     }
 
     if (cs->kind == color::ColorSpace::Kind::Pattern && pref.active) {
@@ -571,7 +722,7 @@ void Interpreter::fill_coverage(const raster::CoverageMask& cov, bool is_stroke,
     RGBA c = is_stroke ? gs_.current_stroke_rgba() : gs_.current_fill_rgba();
     c.a *= alpha_mul;
     (void)resources;
-    comp::composite_solid(*surf_, cov, c, gs_.blend_mode, gs_.clip, gs_.smask.get());
+    comp::composite_solid(*surf_, cov, c, gs_.blend_mode, gs_.clip, get_smask());
 }
 
 bool Interpreter::path_covers_clip_bbox() const noexcept {
@@ -692,10 +843,14 @@ void Interpreter::flush_clip_chain() {
     const int W = surf_->width, H = surf_->height;
 
     auto finish_chain = [&]() {
+        uint64_t single_sig = (clip_chain_.size() == 1 && !clip_chain_[0].has_fill) ? clip_chain_[0].sig : 0ULL;
+        gs_.last_clip_sig = single_sig;
         if (deferred_q_depth_ > 0) {
             int n = std::min<int>(deferred_q_depth_, static_cast<int>(gstack_.size()));
             for (int k = 0; k < n; ++k) {
-                gstack_[gstack_.size() - 1 - static_cast<size_t>(k)].clip = gs_.clip;
+                auto& gf = gstack_[gstack_.size() - 1 - static_cast<size_t>(k)];
+                gf.clip = gs_.clip;
+                gf.last_clip_sig = single_sig;
             }
             deferred_q_depth_ = 0;
         }
@@ -715,10 +870,18 @@ void Interpreter::flush_clip_chain() {
             // Re-use analytic rasterizer directly on flattened edges
             raster::CoverageMask cov;
             if (!step.edges.empty()) {
-                int bx0 = std::clamp(static_cast<int>(std::floor(std::max(gs_.clip.bbox.x0, step.dev_bb.x0))), 0, W);
-                int by0 = std::clamp(static_cast<int>(std::floor(std::max(gs_.clip.bbox.y0, step.dev_bb.y0))), 0, H);
-                int bx1 = std::clamp(static_cast<int>(std::ceil(std::min(gs_.clip.bbox.x1, step.dev_bb.x1))), 0, W);
-                int by1 = std::clamp(static_cast<int>(std::ceil(std::min(gs_.clip.bbox.y1, step.dev_bb.y1))), 0, H);
+                double dx0 = std::max(gs_.clip.bbox.x0, step.dev_bb.x0);
+                double dy0 = std::max(gs_.clip.bbox.y0, step.dev_bb.y0);
+                double dx1 = std::min(gs_.clip.bbox.x1, step.dev_bb.x1);
+                double dy1 = std::min(gs_.clip.bbox.y1, step.dev_bb.y1);
+                if (!std::isfinite(dx0)) dx0 = 0.0;
+                if (!std::isfinite(dy0)) dy0 = 0.0;
+                if (!std::isfinite(dx1)) dx1 = static_cast<double>(W);
+                if (!std::isfinite(dy1)) dy1 = static_cast<double>(H);
+                int bx0 = static_cast<int>(std::clamp(std::floor(dx0), 0.0, static_cast<double>(W)));
+                int by0 = static_cast<int>(std::clamp(std::floor(dy0), 0.0, static_cast<double>(H)));
+                int bx1 = static_cast<int>(std::clamp(std::ceil(dx1), 0.0, static_cast<double>(W)));
+                int by1 = static_cast<int>(std::clamp(std::ceil(dy1), 0.0, static_cast<double>(H)));
                 if (bx0 < bx1 && by0 < by1) {
                     // Build closed subpaths from segments? Simpler: rasterize with 4x4 subpixel exact winding!
                     int bw = bx1 - bx0, bh = by1 - by0;
@@ -1090,13 +1253,15 @@ void Interpreter::flush_clip_chain() {
                     float pre_cm = global_clip_m[ro + x0 + c];
                     const PremulRGBA& sp = acc[row_base + c];
                     if (pre_cm > 0.0f && sp.a > 0.0f) {
+                        size_t idx = ro + x0 + c;
                         float sa = clamp01(sp.a * pre_cm);
                         float inv = 1.0f - sa;
-                        PremulRGBA& d = surf_->pixels[ro + x0 + c];
+                        PremulRGBA& d = surf_->pixels[idx];
                         d.r = sp.r * pre_cm + d.r * inv;
                         d.g = sp.g * pre_cm + d.g * inv;
                         d.b = sp.b * pre_cm + d.b * inv;
                         d.a = sa + d.a * inv;
+                        if (!surf_->shape.empty()) surf_->shape[idx] = sa + surf_->shape[idx] * inv;
                     }
                     float end_cov = (end_j < K) ? 0.0f : (static_cast<float>(rc) * 0.25f);
                     global_clip_m[ro + x0 + c] = std::min(pre_cm, end_cov);
@@ -1136,7 +1301,7 @@ bool Interpreter::try_draw_fast_dot() {
     if (gs_.stroke.cap != raster::LineCap::Round || !gs_.stroke.dash_array.empty()) return false;
     if (gs_.stroke_cs->kind == color::ColorSpace::Kind::Pattern) return false;
     if (gs_.stroke_cs->kind == color::ColorSpace::Kind::Separation && gs_.stroke_cs->sep_name == "None") return true;
-    if (gs_.blend_mode != comp::BlendMode::Normal || gs_.smask || surf_->knockout || (in_type3_ && !type3_colored_)) return false;
+    if (gs_.blend_mode != comp::BlendMode::Normal || has_smask() || surf_->knockout || (in_type3_ && !type3_colored_)) return false;
 
     const auto& vs = path_.verbs;
     const auto& ps = path_.pts;
@@ -1236,17 +1401,31 @@ bool Interpreter::try_draw_fast_dot() {
 
 void Interpreter::paint_path(bool do_fill, raster::FillRule rule, bool do_stroke,
                              const pdf::PdfObj& resources, int depth) {
+    // Fast idempotent clip check: if identical clip (path, ctm, rule) was just applied, A ∩ A == A is an exact no-op!
+    if (!do_fill && !do_stroke && pending_clip_ && !path_.empty() && !gs_.clip.empty) {
+        uint64_t csig = hash_clip_path(path_, gs_.ctm, pending_clip_rule_);
+        if (csig != 0 && ((clip_chain_.empty() && csig == gs_.last_clip_sig) ||
+                          (clip_chain_.size() == 1 && !clip_chain_[0].has_fill && csig == clip_chain_[0].sig))) {
+            pending_clip_ = false;
+            path_.clear();
+            path_ubox_ = Rect::empty();
+            has_cur_pt_ = false;
+            return;
+        }
+    }
     // If we are inside a deferred `q` frame and actually painting/clipping, materialize pre-q chain first!
     if (deferred_q_depth_ > 0 && !clip_chain_.empty()) flush_clip_chain();
     // 1. Check deferred monotone shrinking clip-fill chain (cebolla!)
     if (!do_fill && !do_stroke && pending_clip_) {
+        if (!pending_fills_.empty()) flush_pending_fills();
         if (oc_hidden_depth_ == 0 && !gs_.clip.empty && !path_.empty() &&
             path_.verbs.size() <= 128 && gs_.blend_mode == comp::BlendMode::Normal &&
-            !gs_.smask && !surf_->knockout) {
+            !has_smask() && !surf_->knockout) {
             ClipFillStep step;
             flatten_path_to_segs(step.edges, step.dev_bb);
             step.rule = pending_clip_rule_;
             step.has_fill = false;
+            step.sig = hash_clip_path(path_, gs_.ctm, pending_clip_rule_);
             clip_chain_.push_back(std::move(step));
             pending_clip_ = false;
             path_.clear();
@@ -1257,7 +1436,7 @@ void Interpreter::paint_path(bool do_fill, raster::FillRule rule, bool do_stroke
     }
     if (do_fill && !do_stroke && !pending_clip_ && !clip_chain_.empty()) {
         if (oc_hidden_depth_ == 0 && gs_.blend_mode == comp::BlendMode::Normal &&
-            !gs_.smask && !surf_->knockout && gs_.fill_alpha >= 0.9999f &&
+            !has_smask() && !surf_->knockout && gs_.fill_alpha >= 0.9999f &&
             gs_.fill_cs->kind != color::ColorSpace::Kind::Pattern &&
             !(gs_.fill_cs->kind == color::ColorSpace::Kind::Separation && gs_.fill_cs->sep_name == "None") &&
             path_covers_clip_bbox()) {
@@ -1273,11 +1452,15 @@ void Interpreter::paint_path(bool do_fill, raster::FillRule rule, bool do_stroke
 
     if (oc_hidden_depth_ == 0 && !path_.empty() && !gs_.clip.empty) {
         // 2. Fast direct sub-pixel dot stroke path (helipuerto 28M dots!)
-        if (do_stroke && !do_fill && !pending_clip_ && try_draw_fast_dot()) {
-            path_.clear();
-            path_ubox_ = Rect::empty();
-            has_cur_pt_ = false;
-            return;
+        if (do_stroke && !do_fill && !pending_clip_) {
+            if (!pending_fills_.empty()) flush_pending_fills();
+            if (mdash_.active) flush_micro_dash();
+            if (try_draw_fast_dot()) {
+                path_.clear();
+                path_ubox_ = Rect::empty();
+                has_cur_pt_ = false;
+                return;
+            }
         }
 
         // 3. Fast frustum culling for off-screen geometry (abismo 381 km x 381 km!)
@@ -1319,13 +1502,479 @@ void Interpreter::paint_path(bool do_fill, raster::FillRule rule, bool do_stroke
                 if (!scov.empty()) fill_coverage(scov, true, alpha_mul, resources, depth);
             } else {
                 if (do_fill) {
-                    raster::CoverageMask cov;
-                    raster::rasterize_fill(path_, gs_.ctm, rule, surf_->width, surf_->height, gs_.clip.bbox, cov);
-                    fill_coverage(cov, false, 1.0f, resources, depth);
+                    // Fast zero-allocation exact analytical axis-aligned rectangle fill!
+                    bool handled_rect = false;
+                    if (!gs_.clip.empty && gs_.blend_mode == comp::BlendMode::Normal &&
+                        !has_smask() && !surf_->knockout && surf_->shape.empty() && surf_->galpha.empty() &&
+                        !(in_type3_ && !type3_colored_) &&
+                        gs_.fill_cs->kind != color::ColorSpace::Kind::Pattern &&
+                        !((gs_.fill_cs->kind == color::ColorSpace::Kind::Separation || gs_.fill_cs->kind == color::ColorSpace::Kind::DeviceN) &&
+                          gs_.fill_cs->sep_name == "None") &&
+                        ((path_.verbs.size() == 5 && path_.verbs[4] == raster::Path::Verb::Close) ||
+                         path_.verbs.size() == 4) && path_.pts.size() == 4 &&
+                        path_.verbs[0] == raster::Path::Verb::MoveTo &&
+                        path_.verbs[1] == raster::Path::Verb::LineTo &&
+                        path_.verbs[2] == raster::Path::Verb::LineTo &&
+                        path_.verbs[3] == raster::Path::Verb::LineTo) {
+                        Vec2 d0 = gs_.ctm.apply(path_.pts[0]);
+                        Vec2 d1 = gs_.ctm.apply(path_.pts[1]);
+                        Vec2 d2 = gs_.ctm.apply(path_.pts[2]);
+                        Vec2 d3 = gs_.ctm.apply(path_.pts[3]);
+                        constexpr double EPS = 1e-6;
+                        bool axis_h = (std::abs(d0.y - d1.y) < EPS && std::abs(d1.x - d2.x) < EPS &&
+                                       std::abs(d2.y - d3.y) < EPS && std::abs(d3.x - d0.x) < EPS);
+                        bool axis_v = (std::abs(d0.x - d1.x) < EPS && std::abs(d1.y - d2.y) < EPS &&
+                                       std::abs(d2.x - d3.x) < EPS && std::abs(d3.y - d0.y) < EPS);
+                        if (axis_h || axis_v) {
+                            double rx0 = std::min({d0.x, d1.x, d2.x, d3.x});
+                            double rx1 = std::max({d0.x, d1.x, d2.x, d3.x});
+                            double ry0 = std::min({d0.y, d1.y, d2.y, d3.y});
+                            double ry1 = std::max({d0.y, d1.y, d2.y, d3.y});
+                            Rect bb = Rect{rx0, ry0, rx1, ry1}.intersect(gs_.clip.bbox)
+                                      .intersect({0.0, 0.0, static_cast<double>(surf_->width), static_cast<double>(surf_->height)});
+                            if (!bb.is_empty() && !gs_.clip.has_mask) {
+                                int ix0 = std::clamp(static_cast<int>(std::floor(bb.x0)), 0, surf_->width);
+                                int iy0 = std::clamp(static_cast<int>(std::floor(bb.y0)), 0, surf_->height);
+                                int ix1 = std::clamp(static_cast<int>(std::ceil(bb.x1)), 0, surf_->width);
+                                int iy1 = std::clamp(static_cast<int>(std::ceil(bb.y1)), 0, surf_->height);
+                                if (ix0 < ix1 && iy0 < iy1) {
+                                    if (!pending_fills_.empty()) flush_pending_fills();
+                                    if (mdash_.active) flush_micro_dash();
+                                    RGBA rc = gs_.current_fill_rgba();
+                                    PremulRGBA ps = PremulRGBA::from_straight(rc);
+                                    int full_x0 = std::clamp(static_cast<int>(std::ceil(bb.x0)), ix0, ix1);
+                                    int full_x1 = std::clamp(static_cast<int>(std::floor(bb.x1)), ix0, ix1);
+                                    auto fill_row = [&](size_t ridx) {
+                                        int y = iy0 + static_cast<int>(ridx);
+                                        float cy = static_cast<float>(std::min<double>(y + 1, bb.y1) - std::max<double>(y, bb.y0));
+                                        if (cy <= 0.0f) return;
+                                        PremulRGBA* row = surf_->pixels.data() + static_cast<size_t>(y) * surf_->width;
+                                        if (cy >= 0.9999f && full_x0 < full_x1) {
+                                            if (ix0 < full_x0) {
+                                                float cx = static_cast<float>(std::min<double>(ix0 + 1, bb.x1) - std::max<double>(ix0, bb.x0));
+                                                float c = cx * cy;
+                                                float inv = 1.0f - ps.a * c;
+                                                row[ix0] = {ps.r * c + row[ix0].r * inv, ps.g * c + row[ix0].g * inv,
+                                                            ps.b * c + row[ix0].b * inv, ps.a * c + row[ix0].a * inv};
+                                            }
+                                            simd::blend_solid_full_span(row + full_x0, full_x1 - full_x0, ps);
+                                            if (full_x1 < ix1) {
+                                                int lx = ix1 - 1;
+                                                float cx = static_cast<float>(std::min<double>(lx + 1, bb.x1) - std::max<double>(lx, bb.x0));
+                                                float c = cx * cy;
+                                                float inv = 1.0f - ps.a * c;
+                                                row[lx] = {ps.r * c + row[lx].r * inv, ps.g * c + row[lx].g * inv,
+                                                           ps.b * c + row[lx].b * inv, ps.a * c + row[lx].a * inv};
+                                            }
+                                        } else {
+                                            for (int x = ix0; x < ix1; ++x) {
+                                                float cx = static_cast<float>(std::min<double>(x + 1, bb.x1) - std::max<double>(x, bb.x0));
+                                                float c = cx * cy;
+                                                if (c <= 0.0f) continue;
+                                                float inv = 1.0f - ps.a * c;
+                                                row[x] = {ps.r * c + row[x].r * inv, ps.g * c + row[x].g * inv,
+                                                          ps.b * c + row[x].b * inv, ps.a * c + row[x].a * inv};
+                                            }
+                                        }
+                                    };
+                                    if (static_cast<int64_t>(ix1 - ix0) * (iy1 - iy0) >= 262144) {
+                                        ThreadPool::global().parallel_for(static_cast<size_t>(iy1 - iy0), fill_row);
+                                    } else {
+                                        for (int r = 0; r < iy1 - iy0; ++r) fill_row(static_cast<size_t>(r));
+                                    }
+                                    handled_rect = true;
+                                }
+                            } else if (bb.is_empty()) {
+                                handled_rect = true;
+                            }
+                        }
+                    }
+                    if (!handled_rect) {
+                        // Batch consecutive simple Normal-blend solid fills for parallel rasterization (pergamino, vector PDFs!)
+                        bool can_batch_fill = (!do_stroke && !pending_clip_ && !gs_.clip.empty &&
+                                               gs_.blend_mode == comp::BlendMode::Normal &&
+                                               !has_smask() && !surf_->knockout &&
+                                               surf_->shape.empty() && surf_->galpha.empty() &&
+                                               !(in_type3_ && !type3_colored_) &&
+                                               gs_.fill_cs->kind != color::ColorSpace::Kind::Pattern &&
+                                               !((gs_.fill_cs->kind == color::ColorSpace::Kind::Separation ||
+                                                  gs_.fill_cs->kind == color::ColorSpace::Kind::DeviceN) &&
+                                                 gs_.fill_cs->sep_name == "None") &&
+                                               path_.verbs.size() >= 12 && path_.verbs.size() <= 4096 &&
+                                               ThreadPool::global().num_threads() > 1);
+                        if (can_batch_fill) {
+                            if (mdash_.active) flush_micro_dash();
+                            PendingFill pf;
+                            pf.path = std::move(path_);
+                            pf.ctm = gs_.ctm;
+                            pf.rule = rule;
+                            pf.color = gs_.current_fill_rgba();
+                            pending_fills_.push_back(std::move(pf));
+                            if (pending_fills_.size() >= 64) flush_pending_fills();
+                            path_.clear();
+                            path_ubox_ = Rect::empty();
+                            has_cur_pt_ = false;
+                            return;
+                        }
+                        if (!pending_fills_.empty()) flush_pending_fills();
+                        raster::CoverageMask cov;
+                        raster::rasterize_fill(path_, gs_.ctm, rule, surf_->width, surf_->height, gs_.clip.bbox, cov);
+                        fill_coverage(cov, false, 1.0f, resources, depth);
+                    }
                 }
                 if (do_stroke) {
-                    // Chunk giant stroke paths (> 65536 verbs, e.g. abismo 4.2M rects!) so expand_stroke never allocates 1+ GB!
-                    if (path_.verbs.size() > 65536 && gs_.stroke.dash_array.empty()) {
+                    if (!pending_fills_.empty()) flush_pending_fills();
+                    double stroke_w_px = (gs_.stroke.width <= 0.0) ? 1.0 : (gs_.stroke.width * gs_.ctm.max_scale());
+                    double ctm_sx = std::hypot(gs_.ctm.a, gs_.ctm.b);
+                    double ctm_sy = std::hypot(gs_.ctm.c, gs_.ctm.d);
+                    bool ctm_uniform = (ctm_sx > 1e-12 && ctm_sy > 1e-12 &&
+                                        std::abs(ctm_sx - ctm_sy) <= 1e-3 * std::max(ctm_sx, ctm_sy) &&
+                                        std::abs(gs_.ctm.a * gs_.ctm.c + gs_.ctm.b * gs_.ctm.d) <= 1e-3 * ctm_sx * ctm_sy);
+                    // Exact Liang-Barsky clipped single-segment stroke (defeats grupo_dos_veces 100k x 1M-px bbox
+                    // while preserving 100% exact AA, caps, alpha, blend mode & galpha via expand_stroke!)
+                    bool can_fast_single_seg = (ctm_uniform &&
+                                                path_.verbs.size() == 2 && path_.pts.size() == 2 &&
+                                                path_.verbs[0] == raster::Path::Verb::MoveTo &&
+                                                path_.verbs[1] == raster::Path::Verb::LineTo &&
+                                                gs_.stroke.dash_array.empty() && stroke_w_px <= 4.0);
+                    if (can_fast_single_seg) {
+                        Vec2 a = gs_.ctm.apply(path_.pts[0]);
+                        Vec2 b = gs_.ctm.apply(path_.pts[1]);
+                        double dx = b.x - a.x, dy = b.y - a.y;
+                        double seg_bb_area = std::abs(dx) * std::abs(dy);
+                        if (seg_bb_area > 4096.0 && std::isfinite(a.x) && std::isfinite(a.y) &&
+                            std::isfinite(b.x) && std::isfinite(b.y)) {
+                            if (mdash_.active) flush_micro_dash();
+                            const int W = surf_->width, H = surf_->height;
+                            const Rect cb = gs_.clip.bbox.intersect({0.0, 0.0, static_cast<double>(W), static_cast<double>(H)});
+                            const double pad = stroke_w_px + 2.0;
+                            double t0 = 0.0, t1 = 1.0;
+                            auto clip_lb = [&](double p, double q) noexcept -> bool {
+                                if (std::abs(p) < 1e-18) return q >= 0.0;
+                                double r = q / p;
+                                if (p < 0.0) { if (r > t1) return false; if (r > t0) t0 = r; }
+                                else { if (r < t0) return false; if (r < t1) t1 = r; }
+                                return true;
+                            };
+                            if (!cb.is_empty() &&
+                                clip_lb(-dx, a.x - (cb.x0 - pad)) && clip_lb(dx, (cb.x1 + pad) - a.x) &&
+                                clip_lb(-dy, a.y - (cb.y0 - pad)) && clip_lb(dy, (cb.y1 + pad) - a.y)) {
+                                raster::Path clipped;
+                                clipped.move_to(a.x + t0 * dx, a.y + t0 * dy);
+                                clipped.line_to(a.x + t1 * dx, a.y + t1 * dy);
+                                raster::StrokeStyle dev_st_style = gs_.stroke;
+                                dev_st_style.width = stroke_w_px;
+                                raster::Path dev_stroke;
+                                float alpha_mul = 1.0f;
+                                if (raster::expand_stroke(clipped, Mat::identity(), dev_st_style, cb, dev_stroke, alpha_mul)) {
+                                    // Direct O(length) scanline integrator for a single closed convex stroke polygon:
+                                    // avoids 100k x 4 MB grid memsets on grupo_dos_veces while giving exact 4x AA, caps & galpha!
+                                    bool is_single_poly = (dev_stroke.pts.size() >= 3 && dev_stroke.pts.size() <= 64 &&
+                                                           dev_stroke.verbs.size() == dev_stroke.pts.size() + 1 &&
+                                                           dev_stroke.verbs.front() == raster::Path::Verb::MoveTo &&
+                                                           dev_stroke.verbs.back() == raster::Path::Verb::Close);
+                                    if (is_single_poly) {
+                                        for (size_t vi = 1; vi + 1 < dev_stroke.verbs.size(); ++vi) {
+                                            if (dev_stroke.verbs[vi] != raster::Path::Verb::LineTo) { is_single_poly = false; break; }
+                                        }
+                                    }
+                                    bool fast_direct = (is_single_poly &&
+                                                        gs_.blend_mode == comp::BlendMode::Normal &&
+                                                        !has_smask() && !surf_->knockout && surf_->shape.empty() &&
+                                                        !(in_type3_ && !type3_colored_) &&
+                                                        gs_.stroke_cs->kind != color::ColorSpace::Kind::Pattern &&
+                                                        !((gs_.stroke_cs->kind == color::ColorSpace::Kind::Separation ||
+                                                           gs_.stroke_cs->kind == color::ColorSpace::Kind::DeviceN) &&
+                                                          gs_.stroke_cs->sep_name == "None"));
+                                    if (fast_direct) {
+                                        const auto& pts = dev_stroke.pts;
+                                        const size_t np = pts.size();
+                                        double py_min = pts[0].y, py_max = pts[0].y;
+                                        for (size_t k = 1; k < np; ++k) {
+                                            if (pts[k].y < py_min) py_min = pts[k].y;
+                                            if (pts[k].y > py_max) py_max = pts[k].y;
+                                        }
+                                        const int cix0 = std::clamp(static_cast<int>(std::floor(cb.x0)), 0, W);
+                                        const int cix1 = std::clamp(static_cast<int>(std::ceil(cb.x1)), 0, W);
+                                        const int ry0 = std::max(std::clamp(static_cast<int>(std::floor(cb.y0)), 0, H),
+                                                                 std::clamp(static_cast<int>(std::floor(py_min)), 0, H));
+                                        const int ry1 = std::min(std::clamp(static_cast<int>(std::ceil(cb.y1)), 0, H),
+                                                                 std::clamp(static_cast<int>(std::ceil(py_max)), 0, H));
+                                        const RGBA scol = gs_.current_stroke_rgba();
+                                        const float eff_alpha = scol.a * alpha_mul;
+                                        const float* clip_m = (gs_.clip.has_mask && gs_.clip.mask) ? gs_.clip.mask->data() : nullptr;
+                                        const bool has_ga = !surf_->galpha.empty();
+                                        constexpr int SS = 4;
+                                        constexpr float inv_ss = 1.0f / static_cast<float>(SS);
+                                        double sub_l[SS], sub_r[SS];
+                                        bool sub_ok[SS];
+                                        for (int y = ry0; y < ry1; ++y) {
+                                            double row_xmin = 1e30, row_xmax = -1e30;
+                                            for (int sy = 0; sy < SS; ++sy) {
+                                                double yy = static_cast<double>(y) + (static_cast<double>(sy) + 0.5) * (1.0 / SS);
+                                                double lo = 1e30, hi = -1e30;
+                                                int nh = 0;
+                                                for (size_t e = 0; e < np; ++e) {
+                                                    const Vec2& p0 = pts[e];
+                                                    const Vec2& p1 = pts[(e + 1 == np) ? 0 : (e + 1)];
+                                                    if ((p0.y <= yy && p1.y > yy) || (p1.y <= yy && p0.y > yy)) {
+                                                        double xh = p0.x + (yy - p0.y) * (p1.x - p0.x) / (p1.y - p0.y);
+                                                        if (xh < lo) lo = xh;
+                                                        if (xh > hi) hi = xh;
+                                                        ++nh;
+                                                    }
+                                                }
+                                                sub_ok[sy] = (nh >= 2 && hi > lo);
+                                                if (sub_ok[sy]) {
+                                                    sub_l[sy] = lo; sub_r[sy] = hi;
+                                                    if (lo < row_xmin) row_xmin = lo;
+                                                    if (hi > row_xmax) row_xmax = hi;
+                                                }
+                                            }
+                                            if (row_xmin >= row_xmax) continue;
+                                            int rx0 = std::clamp(static_cast<int>(std::floor(row_xmin)), cix0, cix1);
+                                            int rx1 = std::clamp(static_cast<int>(std::ceil(row_xmax)), cix0, cix1);
+                                            size_t ro = static_cast<size_t>(y) * W;
+                                            for (int x = rx0; x < rx1; ++x) {
+                                                float cov = 0.0f;
+                                                double px0 = static_cast<double>(x), px1 = px0 + 1.0;
+                                                for (int sy = 0; sy < SS; ++sy) {
+                                                    if (!sub_ok[sy]) continue;
+                                                    double ov = std::min(px1, sub_r[sy]) - std::max(px0, sub_l[sy]);
+                                                    if (ov > 0.0) cov += static_cast<float>(ov) * inv_ss;
+                                                }
+                                                if (cov <= 0.0f) continue;
+                                                size_t idx = ro + x;
+                                                if (clip_m) { cov *= clip_m[idx]; if (cov <= 0.0f) continue; }
+                                                float sa = clamp01(eff_alpha * cov);
+                                                float inv = 1.0f - sa;
+                                                PremulRGBA& d = surf_->pixels[idx];
+                                                d.r = scol.r * sa + d.r * inv;
+                                                d.g = scol.g * sa + d.g * inv;
+                                                d.b = scol.b * sa + d.b * inv;
+                                                d.a = sa + d.a * inv;
+                                                if (has_ga) surf_->galpha[idx] = sa + surf_->galpha[idx] * inv;
+                                            }
+                                        }
+                                    } else {
+                                        raster::CoverageMask cov;
+                                        raster::rasterize_fill(dev_stroke, Mat::identity(), raster::FillRule::NonZero,
+                                                               W, H, cb, cov);
+                                        fill_coverage(cov, true, alpha_mul, resources, depth);
+                                    }
+                                }
+                            }
+                            can_fast_single_seg = true;
+                        } else {
+                            can_fast_single_seg = false;
+                        }
+                    }
+                    // Ultra-fast Direct Parallel Hairline/Sub-Pixel Compound Stroke (abismo levels 7..10: 4.2M rects!)
+                    // Avoids expanding 4M subpaths into 16M stroke polygon edges when stroke width <= 0.5 px and polyline-only!
+                    bool has_curves = false;
+                    if (!can_fast_single_seg && ctm_uniform && path_.verbs.size() > 1024 &&
+                        gs_.stroke.dash_array.empty() && stroke_w_px <= 0.5) {
+                        for (auto v : path_.verbs) {
+                            if (v == raster::Path::Verb::QuadTo || v == raster::Path::Verb::CubicTo) {
+                                has_curves = true; break;
+                            }
+                        }
+                    }
+                    bool can_fast_hairline = (!can_fast_single_seg && !has_curves && ctm_uniform &&
+                                              path_.verbs.size() > 1024 && gs_.stroke.dash_array.empty() &&
+                                              stroke_w_px <= 0.5 &&
+                                              gs_.blend_mode == comp::BlendMode::Normal &&
+                                              !has_smask() && !surf_->knockout &&
+                                              surf_->shape.empty() && surf_->galpha.empty() &&
+                                              !(in_type3_ && !type3_colored_) &&
+                                              gs_.stroke_cs->kind != color::ColorSpace::Kind::Pattern &&
+                                              !((gs_.stroke_cs->kind == color::ColorSpace::Kind::Separation ||
+                                                 gs_.stroke_cs->kind == color::ColorSpace::Kind::DeviceN) &&
+                                                gs_.stroke_cs->sep_name == "None"));
+                    if (can_fast_hairline) {
+                        if (mdash_.active) flush_micro_dash();
+                        const int W = surf_->width, H = surf_->height;
+                        const Rect cb = gs_.clip.bbox.intersect({0.0, 0.0, static_cast<double>(W), static_cast<double>(H)});
+                        bool hl_done = true;
+                        if (!cb.is_empty()) {
+                            struct HSeg { float x0, y0, x1, y1; };
+                            std::vector<HSeg> segs;
+                            segs.reserve(path_.verbs.size());
+                            Vec2 sub_s{0, 0}, cur{0, 0};
+                            bool has_c = false;
+                            size_t pi = 0;
+                            const float hw = static_cast<float>(std::max(0.0005, stroke_w_px * 0.5));
+                            const double pad = static_cast<double>(hw) + 1.0;
+                            auto add_seg = [&](Vec2 a, Vec2 b) {
+                                if (!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(b.x) || !std::isfinite(b.y)) return;
+                                double dx = b.x - a.x, dy = b.y - a.y;
+                                double t0 = 0.0, t1 = 1.0;
+                                auto clip_lb = [&](double p, double q) noexcept -> bool {
+                                    if (std::abs(p) < 1e-18) return q >= 0.0;
+                                    double r = q / p;
+                                    if (p < 0.0) { if (r > t1) return false; if (r > t0) t0 = r; }
+                                    else { if (r < t0) return false; if (r < t1) t1 = r; }
+                                    return true;
+                                };
+                                if (!clip_lb(-dx, a.x - (cb.x0 - pad)) || !clip_lb(dx, (cb.x1 + pad) - a.x) ||
+                                    !clip_lb(-dy, a.y - (cb.y0 - pad)) || !clip_lb(dy, (cb.y1 + pad) - a.y)) return;
+                                segs.push_back({static_cast<float>(a.x + t0 * dx), static_cast<float>(a.y + t0 * dy),
+                                                static_cast<float>(a.x + t1 * dx), static_cast<float>(a.y + t1 * dy)});
+                            };
+                            for (raster::Path::Verb v : path_.verbs) {
+                                switch (v) {
+                                case raster::Path::Verb::MoveTo:
+                                    cur = gs_.ctm.apply(path_.pts[pi++]);
+                                    sub_s = cur; has_c = true;
+                                    break;
+                                case raster::Path::Verb::LineTo: {
+                                    Vec2 nxt = gs_.ctm.apply(path_.pts[pi++]);
+                                    if (has_c) add_seg(cur, nxt);
+                                    cur = nxt;
+                                    break;
+                                }
+                                case raster::Path::Verb::QuadTo:
+                                    pi += 2; break;
+                                case raster::Path::Verb::CubicTo:
+                                    pi += 3; break;
+                                case raster::Path::Verb::Close:
+                                    if (has_c) { add_seg(cur, sub_s); cur = sub_s; }
+                                    break;
+                                }
+                            }
+                            if (!segs.empty()) {
+                                constexpr int BAND_H = 32;
+                                const int nbands = (H + BAND_H - 1) / BAND_H;
+                                // Bin segments into horizontal bands (flat CSR using size_t offsets)
+                                std::vector<size_t> bcnt(static_cast<size_t>(nbands), 0);
+                                size_t total_entries = 0;
+                                for (const auto& s : segs) {
+                                    int b0 = std::clamp(static_cast<int>(std::floor(std::min(s.y0, s.y1) - hw)) / BAND_H, 0, nbands - 1);
+                                    int b1 = std::clamp(static_cast<int>(std::floor(std::max(s.y0, s.y1) + hw)) / BAND_H, 0, nbands - 1);
+                                    for (int b = b0; b <= b1; ++b) ++bcnt[static_cast<size_t>(b)];
+                                    total_entries += static_cast<size_t>(b1 - b0 + 1);
+                                }
+                                if (total_entries > 64'000'000ULL) {
+                                    hl_done = false;
+                                } else {
+                                    std::vector<size_t> boff(static_cast<size_t>(nbands + 1), 0);
+                                    for (int b = 0; b < nbands; ++b) boff[static_cast<size_t>(b + 1)] = boff[static_cast<size_t>(b)] + bcnt[static_cast<size_t>(b)];
+                                    std::vector<uint32_t> bidx_arr(boff[static_cast<size_t>(nbands)]);
+                                    {
+                                        std::vector<size_t> cur_o = boff;
+                                        for (uint32_t si = 0; si < static_cast<uint32_t>(segs.size()); ++si) {
+                                            const auto& s = segs[si];
+                                            int b0 = std::clamp(static_cast<int>(std::floor(std::min(s.y0, s.y1) - hw)) / BAND_H, 0, nbands - 1);
+                                            int b1 = std::clamp(static_cast<int>(std::floor(std::max(s.y0, s.y1) + hw)) / BAND_H, 0, nbands - 1);
+                                            for (int b = b0; b <= b1; ++b) bidx_arr[cur_o[static_cast<size_t>(b)]++] = si;
+                                        }
+                                    }
+                                    const RGBA scol = gs_.current_stroke_rgba();
+                                    const PremulRGBA ps = PremulRGBA::from_straight(scol);
+                                    const float sw_f = static_cast<float>(stroke_w_px);
+                                    const float* clip_m = (gs_.clip.has_mask && gs_.clip.mask) ? gs_.clip.mask->data() : nullptr;
+                                    const int cix0 = std::clamp(static_cast<int>(std::floor(cb.x0)), 0, W);
+                                    const int cix1 = std::clamp(static_cast<int>(std::ceil(cb.x1)), 0, W);
+                                    const int ciy0 = std::clamp(static_cast<int>(std::floor(cb.y0)), 0, H);
+                                    const int ciy1 = std::clamp(static_cast<int>(std::ceil(cb.y1)), 0, H);
+                                    const HSeg* sptr = segs.data();
+                                    const uint32_t* biptr = bidx_arr.data();
+
+                                    ThreadPool::global().parallel_for(static_cast<size_t>(nbands), [&](size_t bi) {
+                                        size_t s0 = boff[bi], s1 = boff[bi + 1];
+                                        if (s0 == s1) return;
+                                        int ry0 = std::max(ciy0, static_cast<int>(bi) * BAND_H);
+                                        int ry1 = std::min(ciy1, static_cast<int>(bi) * BAND_H + BAND_H);
+                                        if (ry0 >= ry1) return;
+                                        int bh = ry1 - ry0;
+                                        thread_local std::vector<float> bcov;
+                                        bcov.assign(static_cast<size_t>(bh) * static_cast<size_t>(W), 0.0f);
+
+                                        for (size_t p = s0; p < s1; ++p) {
+                                            const HSeg& sg = sptr[biptr[p]];
+                                            float dx = sg.x1 - sg.x0, dy = sg.y1 - sg.y0;
+                                            if (std::abs(dy) < 1e-4f) {
+                                                // Exact horizontal strip overlap
+                                                float xlo = std::min(sg.x0, sg.x1), xhi = std::max(sg.x0, sg.x1);
+                                                float ylo = sg.y0 - hw, yhi = sg.y0 + hw;
+                                                int iy0 = std::max(ry0, static_cast<int>(std::floor(ylo)));
+                                                int iy1 = std::min(ry1 - 1, static_cast<int>(std::floor(yhi)));
+                                                int ix0 = std::max(cix0, static_cast<int>(std::floor(xlo)));
+                                                int ix1 = std::min(cix1 - 1, static_cast<int>(std::floor(xhi)));
+                                                for (int y = iy0; y <= iy1; ++y) {
+                                                    float oy = std::min(static_cast<float>(y + 1), yhi) - std::max(static_cast<float>(y), ylo);
+                                                    if (oy <= 0.0f) continue;
+                                                    float* row = bcov.data() + static_cast<size_t>(y - ry0) * W;
+                                                    for (int x = ix0; x <= ix1; ++x) {
+                                                        float ox = std::min(static_cast<float>(x + 1), xhi) - std::max(static_cast<float>(x), xlo);
+                                                        if (ox > 0.0f) row[x] = std::min(1.0f, row[x] + ox * oy);
+                                                    }
+                                                }
+                                            } else if (std::abs(dx) < 1e-4f) {
+                                                // Exact vertical strip overlap
+                                                float ylo = std::min(sg.y0, sg.y1), yhi = std::max(sg.y0, sg.y1);
+                                                float xlo = sg.x0 - hw, xhi = sg.x0 + hw;
+                                                int iy0 = std::max(ry0, static_cast<int>(std::floor(ylo)));
+                                                int iy1 = std::min(ry1 - 1, static_cast<int>(std::floor(yhi)));
+                                                int ix0 = std::max(cix0, static_cast<int>(std::floor(xlo)));
+                                                int ix1 = std::min(cix1 - 1, static_cast<int>(std::floor(xhi)));
+                                                for (int y = iy0; y <= iy1; ++y) {
+                                                    float oy = std::min(static_cast<float>(y + 1), yhi) - std::max(static_cast<float>(y), ylo);
+                                                    if (oy <= 0.0f) continue;
+                                                    float* row = bcov.data() + static_cast<size_t>(y - ry0) * W;
+                                                    for (int x = ix0; x <= ix1; ++x) {
+                                                        float ox = std::min(static_cast<float>(x + 1), xhi) - std::max(static_cast<float>(x), xlo);
+                                                        if (ox > 0.0f) row[x] = std::min(1.0f, row[x] + ox * oy);
+                                                    }
+                                                }
+                                            } else {
+                                                // General oblique hairline: clip to band & step at 1px intervals
+                                                float ax = sg.x0, ay = sg.y0, bx = sg.x1, by = sg.y1;
+                                                if (ay > by) { std::swap(ax, bx); std::swap(ay, by); }
+                                                float inv_dy = 1.0f / (by - ay);
+                                                if (ay < static_cast<float>(ry0) - hw) {
+                                                    float ny = static_cast<float>(ry0) - hw;
+                                                    ax += (ny - ay) * (bx - ax) * inv_dy; ay = ny;
+                                                }
+                                                if (by > static_cast<float>(ry1) + hw) {
+                                                    float ny = static_cast<float>(ry1) + hw;
+                                                    bx += (ny - by) * (bx - ax) * inv_dy; by = ny;
+                                                }
+                                                float sdx = bx - ax, sdy = by - ay;
+                                                float len = std::hypot(sdx, sdy);
+                                                int steps = std::clamp(static_cast<int>(std::ceil(len)), 1, 16384);
+                                                float inv_st = 1.0f / static_cast<float>(steps);
+                                                float area_step = (len * inv_st) * sw_f;
+                                                for (int k = 0; k < steps; ++k) {
+                                                    float t = (static_cast<float>(k) + 0.5f) * inv_st;
+                                                    float px = ax + sdx * t, py = ay + sdy * t;
+                                                    int ix = static_cast<int>(std::floor(px));
+                                                    int iy = static_cast<int>(std::floor(py));
+                                                    if (ix >= cix0 && ix < cix1 && iy >= ry0 && iy < ry1) {
+                                                        float& cell = bcov[static_cast<size_t>(iy - ry0) * W + ix];
+                                                        cell = std::min(1.0f, cell + area_step);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        for (int y = ry0; y < ry1; ++y) {
+                                            float* crow = bcov.data() + static_cast<size_t>(y - ry0) * W;
+                                            if (clip_m) {
+                                                const float* cmr = clip_m + static_cast<size_t>(y) * W;
+                                                for (int x = cix0; x < cix1; ++x) crow[x] *= cmr[x];
+                                            }
+                                            PremulRGBA* dst = surf_->pixels.data() + static_cast<size_t>(y) * W + cix0;
+                                            simd::blend_solid_over_span(dst, crow + cix0, cix1 - cix0, ps);
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        if (hl_done) can_fast_single_seg = true;
+                    }
+                    if (can_fast_single_seg) {
+                        // Already rasterized directly above!
+                    } else if (path_.verbs.size() > 65536 && gs_.stroke.dash_array.empty()) {
                         const int W = surf_->width, H = surf_->height;
                         std::vector<float> union_cov(static_cast<size_t>(W) * H, 0.0f);
                         int ux0 = W, uy0 = H, ux1 = 0, uy1 = 0;
@@ -1396,18 +2045,19 @@ void Interpreter::paint_path(bool do_fill, raster::FillRule rule, bool do_stroke
                         raster::Path dev_stroke;
                         float alpha_mul = 1.0f;
                         if (raster::expand_stroke(path_, gs_.ctm, gs_.stroke, gs_.clip.bbox, dev_stroke, alpha_mul)) {
-                            raster::CoverageMask cov;
-                            raster::rasterize_fill(dev_stroke, Mat::identity(), raster::FillRule::NonZero,
-                                                   surf_->width, surf_->height, gs_.clip.bbox, cov);
                             // Unified non-conflating batch for consecutive same-color micro-dashed strokes (guiones!)
                             bool can_batch_mdash = (alpha_mul < 0.9999f && alpha_mul > 0.0f &&
                                                     gs_.blend_mode == comp::BlendMode::Normal &&
-                                                    !gs_.smask && !surf_->knockout &&
+                                                    !has_smask() && !surf_->knockout &&
                                                     gs_.stroke_alpha >= 0.9999f &&
                                                     !(in_type3_ && !type3_colored_) &&
                                                     gs_.stroke_cs->kind != color::ColorSpace::Kind::Pattern &&
                                                     !(gs_.stroke_cs->kind == color::ColorSpace::Kind::Separation && gs_.stroke_cs->sep_name == "None"));
-                            if (can_batch_mdash && !cov.empty()) {
+                            // Ultra-fast direct convex-quad scanline integrator for single straight micro-dashed segments!
+                            // Avoids allocating & zeroing 999 full-page 1000x1000 CoverageMasks -> 40x faster guiones!
+                            if (can_batch_mdash && dev_stroke.verbs.size() == 5 && dev_stroke.pts.size() == 4 &&
+                                dev_stroke.verbs[0] == raster::Path::Verb::MoveTo &&
+                                dev_stroke.verbs[4] == raster::Path::Verb::Close) {
                                 RGBA col = gs_.current_stroke_rgba();
                                 if (mdash_.active &&
                                     (std::abs(mdash_.color.r - col.r) > 1e-4f ||
@@ -1426,33 +2076,124 @@ void Interpreter::paint_path(bool do_fill, raster::FillRule rule, bool do_stroke
                                     mdash_.color = col;
                                     mdash_.x0 = W; mdash_.y0 = H; mdash_.x1 = 0; mdash_.y1 = 0;
                                 }
-                                mdash_.x0 = std::min(mdash_.x0, cov.x0);
-                                mdash_.y0 = std::min(mdash_.y0, cov.y0);
-                                mdash_.x1 = std::max(mdash_.x1, cov.x1);
-                                mdash_.y1 = std::max(mdash_.y1, cov.y1);
-                                int cw = cov.width();
-                                for (int y = cov.y0; y < cov.y1; ++y) {
+                                const Vec2 q[4] = {dev_stroke.pts[0], dev_stroke.pts[1], dev_stroke.pts[2], dev_stroke.pts[3]};
+                                double qy0 = std::min({q[0].y, q[1].y, q[2].y, q[3].y});
+                                double qy1 = std::max({q[0].y, q[1].y, q[2].y, q[3].y});
+                                int ry0 = std::clamp(static_cast<int>(std::floor(qy0)), 0, H);
+                                int ry1 = std::clamp(static_cast<int>(std::ceil(qy1)), 0, H);
+                                const int clip_x0 = std::clamp(static_cast<int>(std::floor(gs_.clip.bbox.x0)), 0, W);
+                                const int clip_x1 = std::clamp(static_cast<int>(std::ceil(gs_.clip.bbox.x1)), 0, W);
+                                ry0 = std::max(ry0, std::clamp(static_cast<int>(std::floor(gs_.clip.bbox.y0)), 0, H));
+                                ry1 = std::min(ry1, std::clamp(static_cast<int>(std::ceil(gs_.clip.bbox.y1)), 0, H));
+
+                                constexpr int SS = 4;
+                                constexpr float inv_ss = 1.0f / static_cast<float>(SS);
+                                double xs_hit[4];
+                                for (int y = ry0; y < ry1; ++y) {
+                                    // Compute union [x_min, x_max] across 4 sub-scanlines, then integrate exact sub-row intervals!
+                                    double row_xmin = 1e30, row_xmax = -1e30;
+                                    double sub_l[SS], sub_r[SS];
+                                    bool sub_ok[SS]{};
+                                    for (int sy = 0; sy < SS; ++sy) {
+                                        double yy = static_cast<double>(y) + (static_cast<double>(sy) + 0.5) * (1.0 / SS);
+                                        int nh = 0;
+                                        for (int e = 0; e < 4; ++e) {
+                                            Vec2 a = q[e], b = q[(e + 1) & 3];
+                                            if ((a.y <= yy && b.y > yy) || (b.y <= yy && a.y > yy)) {
+                                                xs_hit[nh++] = a.x + (yy - a.y) * (b.x - a.x) / (b.y - a.y);
+                                            }
+                                        }
+                                        if (nh >= 2) {
+                                            double lo = xs_hit[0], hi = xs_hit[0];
+                                            for (int k = 1; k < nh; ++k) { if (xs_hit[k] < lo) lo = xs_hit[k]; if (xs_hit[k] > hi) hi = xs_hit[k]; }
+                                            sub_l[sy] = lo; sub_r[sy] = hi; sub_ok[sy] = true;
+                                            if (lo < row_xmin) row_xmin = lo;
+                                            if (hi > row_xmax) row_xmax = hi;
+                                        }
+                                    }
+                                    if (row_xmin >= row_xmax) continue;
+                                    int rx0 = std::clamp(static_cast<int>(std::floor(row_xmin)), clip_x0, clip_x1);
+                                    int rx1 = std::clamp(static_cast<int>(std::ceil(row_xmax)), clip_x0, clip_x1);
+                                    if (rx0 >= rx1) continue;
+                                    mdash_.x0 = std::min(mdash_.x0, rx0);
+                                    mdash_.x1 = std::max(mdash_.x1, rx1);
+                                    mdash_.y0 = std::min(mdash_.y0, y);
+                                    mdash_.y1 = std::max(mdash_.y1, y + 1);
                                     size_t ro = static_cast<size_t>(y) * W;
-                                    const float* sr = cov.cov.data() + static_cast<size_t>(y - cov.y0) * cw;
-                                    for (int x = cov.x0; x < cov.x1; ++x) {
-                                        float c = sr[x - cov.x0];
-                                        if (c <= 0.0f) continue;
+                                    for (int x = rx0; x < rx1; ++x) {
+                                        float cov_sum = 0.0f;
+                                        double px0 = static_cast<double>(x), px1 = px0 + 1.0;
+                                        for (int sy = 0; sy < SS; ++sy) {
+                                            if (!sub_ok[sy]) continue;
+                                            double ov = std::min(px1, sub_r[sy]) - std::max(px0, sub_l[sy]);
+                                            if (ov > 0.0) cov_sum += static_cast<float>(ov) * inv_ss;
+                                        }
+                                        if (cov_sum <= 0.0f) continue;
                                         size_t idx = ro + x;
                                         float g = mdash_.geom_cov[idx];
                                         float ic = mdash_.ink_cov[idx];
-                                        float c_new = std::min(c, 1.0f - g);
-                                        float c_ov = c - c_new;
+                                        float c_new = std::min(cov_sum, 1.0f - g);
+                                        float c_ov = cov_sum - c_new;
                                         float add = c_new * alpha_mul;
                                         if (c_ov > 0.0f && g > 1e-6f) {
                                             float eff_old = std::min(1.0f, ic / g);
                                             add += c_ov * alpha_mul * (1.0f - eff_old);
                                         }
-                                        mdash_.geom_cov[idx] = std::min(1.0f, g + c);
+                                        mdash_.geom_cov[idx] = std::min(1.0f, g + cov_sum);
                                         mdash_.ink_cov[idx] = std::min(1.0f, ic + add);
                                     }
                                 }
                             } else {
-                                fill_coverage(cov, true, alpha_mul, resources, depth);
+                                raster::CoverageMask cov;
+                                raster::rasterize_fill(dev_stroke, Mat::identity(), raster::FillRule::NonZero,
+                                                       surf_->width, surf_->height, gs_.clip.bbox, cov);
+                                if (can_batch_mdash && !cov.empty()) {
+                                    RGBA col = gs_.current_stroke_rgba();
+                                    if (mdash_.active &&
+                                        (std::abs(mdash_.color.r - col.r) > 1e-4f ||
+                                         std::abs(mdash_.color.g - col.g) > 1e-4f ||
+                                         std::abs(mdash_.color.b - col.b) > 1e-4f ||
+                                         std::abs(mdash_.color.a - col.a) > 1e-4f)) {
+                                        flush_micro_dash();
+                                    }
+                                    const int W = surf_->width, H = surf_->height;
+                                    if (!mdash_.active) {
+                                        if (mdash_.geom_cov.size() != static_cast<size_t>(W) * H) {
+                                            mdash_.geom_cov.assign(static_cast<size_t>(W) * H, 0.0f);
+                                            mdash_.ink_cov.assign(static_cast<size_t>(W) * H, 0.0f);
+                                        }
+                                        mdash_.active = true;
+                                        mdash_.color = col;
+                                        mdash_.x0 = W; mdash_.y0 = H; mdash_.x1 = 0; mdash_.y1 = 0;
+                                    }
+                                    mdash_.x0 = std::min(mdash_.x0, cov.x0);
+                                    mdash_.y0 = std::min(mdash_.y0, cov.y0);
+                                    mdash_.x1 = std::max(mdash_.x1, cov.x1);
+                                    mdash_.y1 = std::max(mdash_.y1, cov.y1);
+                                    int cw = cov.width();
+                                    for (int y = cov.y0; y < cov.y1; ++y) {
+                                        size_t ro = static_cast<size_t>(y) * W;
+                                        const float* sr = cov.cov.data() + static_cast<size_t>(y - cov.y0) * cw;
+                                        for (int x = cov.x0; x < cov.x1; ++x) {
+                                            float c = sr[x - cov.x0];
+                                            if (c <= 0.0f) continue;
+                                            size_t idx = ro + x;
+                                            float g = mdash_.geom_cov[idx];
+                                            float ic = mdash_.ink_cov[idx];
+                                            float c_new = std::min(c, 1.0f - g);
+                                            float c_ov = c - c_new;
+                                            float add = c_new * alpha_mul;
+                                            if (c_ov > 0.0f && g > 1e-6f) {
+                                                float eff_old = std::min(1.0f, ic / g);
+                                                add += c_ov * alpha_mul * (1.0f - eff_old);
+                                            }
+                                            mdash_.geom_cov[idx] = std::min(1.0f, g + c);
+                                            mdash_.ink_cov[idx] = std::min(1.0f, ic + add);
+                                        }
+                                    }
+                                } else {
+                                    fill_coverage(cov, true, alpha_mul, resources, depth);
+                                }
                             }
                         }
                     }
@@ -1461,10 +2202,15 @@ void Interpreter::paint_path(bool do_fill, raster::FillRule rule, bool do_stroke
         }
     }
     if (pending_clip_) {
+        if (!pending_fills_.empty()) flush_pending_fills();
         if (mdash_.active) flush_micro_dash();
-        raster::CoverageMask cov;
-        raster::rasterize_fill(path_, gs_.ctm, pending_clip_rule_, surf_->width, surf_->height, gs_.clip.bbox, cov);
-        comp::clip_intersect(gs_.clip, cov, surf_->width, surf_->height);
+        uint64_t csig = hash_clip_path(path_, gs_.ctm, pending_clip_rule_);
+        if (csig == 0 || csig != gs_.last_clip_sig) {
+            raster::CoverageMask cov;
+            raster::rasterize_fill(path_, gs_.ctm, pending_clip_rule_, surf_->width, surf_->height, gs_.clip.bbox, cov);
+            comp::clip_intersect(gs_.clip, cov, surf_->width, surf_->height);
+            gs_.last_clip_sig = csig;
+        }
         pending_clip_ = false;
     }
     if (path_.pts.capacity() > 262144) {
@@ -1502,7 +2248,7 @@ void Interpreter::paint_pattern(const PatternRef& pref, const raster::CoverageMa
         auto sh = shading::parse_shading(doc_, sh_obj, &pref.resources);
         if (sh) {
             shading::render_shading(*sh, pat_to_dev, uncolored_rgba.a * alpha_mul, gs_.blend_mode,
-                                    *surf_, gs_.clip, gs_.smask.get(), &cov);
+                                    *surf_, gs_.clip, get_smask(), &cov);
         }
         return;
     }
@@ -1595,7 +2341,7 @@ void Interpreter::paint_pattern(const PatternRef& pref, const raster::CoverageMa
             if (avg.a > 1e-6f) {
                 RGBA col{clamp01(avg.r / avg.a), clamp01(avg.g / avg.a), clamp01(avg.b / avg.a),
                          clamp01(avg.a * uncolored_rgba.a * alpha_mul)};
-                comp::composite_solid(*surf_, cov, col, gs_.blend_mode, gs_.clip, gs_.smask.get());
+                comp::composite_solid(*surf_, cov, col, gs_.blend_mode, gs_.clip, get_smask());
             }
             return;
         }
@@ -1624,7 +2370,7 @@ void Interpreter::paint_pattern(const PatternRef& pref, const raster::CoverageMa
                 comp::clip_intersect(base_clip, cov, surf_->width, surf_->height);
                 if (base_clip.empty) return;
 
-                bool direct = (gs_.blend_mode == comp::BlendMode::Normal && !gs_.smask &&
+                bool direct = (gs_.blend_mode == comp::BlendMode::Normal && !has_smask() &&
                                !surf_->knockout && uncolored_rgba.a * alpha_mul >= 0.9999f);
                 comp::Surface tmp_surf;
                 comp::Surface* target = surf_;
@@ -1680,7 +2426,7 @@ void Interpreter::paint_pattern(const PatternRef& pref, const raster::CoverageMa
                 }
                 if (!direct) {
                     comp::composite_group(*surf_, tmp_surf, uncolored_rgba.a * alpha_mul,
-                                          gs_.blend_mode, base_clip, gs_.smask.get());
+                                          gs_.blend_mode, base_clip, get_smask());
                 }
                 return;
             }
@@ -1737,8 +2483,9 @@ void Interpreter::paint_pattern(const PatternRef& pref, const raster::CoverageMa
 
             const int cw = cov.width();
             const float* clip_m = (gs_.clip.has_mask && gs_.clip.mask) ? gs_.clip.mask->data() : nullptr;
-            const float* sm_m = (gs_.smask && gs_.smask->width == surf_->width && gs_.smask->height == surf_->height)
-                                ? gs_.smask->alpha.data() : nullptr;
+            const comp::SoftMask* sm_ptr = get_smask();
+            const float* sm_m = (sm_ptr && sm_ptr->width == surf_->width && sm_ptr->height == surf_->height)
+                                ? sm_ptr->alpha.data() : nullptr;
             const float ext_a = uncolored_rgba.a * alpha_mul;
             const comp::BlendMode bm = gs_.blend_mode;
             const auto& pyr = entry->pyr;
@@ -1806,6 +2553,14 @@ void Interpreter::paint_pattern(const PatternRef& pref, const raster::CoverageMa
             sub.in_type3_ = true;
             sub.type3_colored_ = false;
             sub.type3_color_ = {uncolored_rgba.r, uncolored_rgba.g, uncolored_rgba.b, 1.0f};
+            sub.gs_.fill_cs = color::make_device_rgb();
+            sub.gs_.fill_comps[0] = uncolored_rgba.r;
+            sub.gs_.fill_comps[1] = uncolored_rgba.g;
+            sub.gs_.fill_comps[2] = uncolored_rgba.b;
+            sub.gs_.stroke_cs = sub.gs_.fill_cs;
+            sub.gs_.stroke_comps[0] = uncolored_rgba.r;
+            sub.gs_.stroke_comps[1] = uncolored_rgba.g;
+            sub.gs_.stroke_comps[2] = uncolored_rgba.b;
         }
         sub.run_stream(*pbytes, pres, depth + 1);
 
@@ -1824,12 +2579,12 @@ void Interpreter::paint_pattern(const PatternRef& pref, const raster::CoverageMa
                 return {clamp01(p.r / p.a), clamp01(p.g / p.a), clamp01(p.b / p.a),
                         clamp01(p.a * uncolored_rgba.a * alpha_mul)};
             } else {
-                int kx0 = static_cast<int>(std::ceil((pt.x - bbox.x1) / ax));
+                int kx0 = static_cast<int>(std::floor((pt.x - bbox.x1) / ax)) + 1;
                 int kx1 = static_cast<int>(std::floor((pt.x - bbox.x0) / ax));
-                int ky0 = static_cast<int>(std::ceil((pt.y - bbox.y1) / ay));
+                int ky0 = static_cast<int>(std::floor((pt.y - bbox.y1) / ay)) + 1;
                 int ky1 = static_cast<int>(std::floor((pt.y - bbox.y0) / ay));
-                kx1 = std::min(kx1, kx0 + 16);
-                ky1 = std::min(ky1, ky0 + 16);
+                kx1 = std::min(kx1, kx0 + 64);
+                ky1 = std::min(ky1, ky0 + 64);
                 PremulRGBA acc = PremulRGBA::clear();
                 for (int ky = ky0; ky <= ky1; ++ky) {
                     double v = pt.y - ky * ay - bbox.y0;
@@ -1852,11 +2607,11 @@ void Interpreter::paint_pattern(const PatternRef& pref, const raster::CoverageMa
                 return {clamp01(acc.r / acc.a), clamp01(acc.g / acc.a), clamp01(acc.b / acc.a),
                         clamp01(acc.a * uncolored_rgba.a * alpha_mul)};
             }
-        }, gs_.blend_mode, gs_.clip, gs_.smask.get());
+        }, gs_.blend_mode, gs_.clip, get_smask());
     }
 }
 
-std::shared_ptr<comp::SoftMask> Interpreter::build_softmask(const pdf::PdfObj& sm_dict, int depth) {
+std::shared_ptr<comp::SoftMask> Interpreter::build_softmask(const pdf::PdfObj& sm_dict, const Mat& sm_ctm, int depth) {
     if (depth > 80 || smask_depth_ >= 4 || !sm_dict.is_dict()) return nullptr;
     pdf::PdfObj s_obj = doc_.dict_get_resolved(sm_dict, "S");
     bool is_lum = (s_obj.is_name() && s_obj.sval == "Luminosity");
@@ -1883,19 +2638,54 @@ std::shared_ptr<comp::SoftMask> Interpreter::build_softmask(const pdf::PdfObj& s
     }
 
     // Optional transfer function /TR
+    int tr_id = 0;
+    bool has_inline_tr = false;
     std::shared_ptr<psfn::Function> tr_fn;
     if (const pdf::PdfObj* tr = sm_dict.dict_get("TR")) {
+        if (tr->is_ref()) tr_id = tr->refval.num;
         pdf::PdfObj rtr = doc_.resolve(*tr);
-        if (!rtr.is_name()) tr_fn = psfn::parse_function(doc_, rtr);
+        if (!rtr.is_name()) {
+            tr_fn = psfn::parse_function(doc_, rtr);
+            if (tr_id == 0 && tr_fn) has_inline_tr = true;
+        }
+    }
+
+    int g_id = g_obj.stream->obj_num;
+    uint64_t cache_key = 0;
+    bool cacheable = (g_id > 0 && !has_inline_tr);
+    if (cacheable) {
+        auto mix = [](uint64_t h, uint64_t v) noexcept -> uint64_t {
+            h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        };
+        auto dbits = [](double d) noexcept -> uint64_t {
+            uint64_t b = 0;
+            if (d == 0.0) d = 0.0;
+            std::memcpy(&b, &d, 8);
+            return b;
+        };
+        cache_key = mix(static_cast<uint64_t>(g_id), static_cast<uint64_t>(is_lum ? 1 : 0));
+        cache_key = mix(cache_key, static_cast<uint64_t>(tr_id));
+        cache_key = mix(cache_key, (static_cast<uint64_t>(surf_->width) << 32) | static_cast<uint64_t>(surf_->height));
+        cache_key = mix(cache_key, pack_rgba_u32(RGBA{bc.r, bc.g, bc.b, bc.a}));
+        cache_key = mix(cache_key, dbits(sm_ctm.a));
+        cache_key = mix(cache_key, dbits(sm_ctm.b));
+        cache_key = mix(cache_key, dbits(sm_ctm.c));
+        cache_key = mix(cache_key, dbits(sm_ctm.d));
+        cache_key = mix(cache_key, dbits(sm_ctm.e));
+        cache_key = mix(cache_key, dbits(sm_ctm.f));
+        if (auto it = cache_->smask_cache.find(cache_key); it != cache_->smask_cache.end()) {
+            return it->second;
+        }
     }
 
     comp::Surface sm_surf;
     sm_surf.init(surf_->width, surf_->height, bc);
 
-    Interpreter sub(doc_, sm_surf, gs_.ctm, budget_, cache_);
+    Interpreter sub(doc_, sm_surf, sm_ctm, budget_, cache_);
     sub.smask_depth_ = smask_depth_ + 1;
     // Note: SMask group G is drawn in the graphics state's CTM at time of gs operator, with fresh default clip!
-    sub.gs_.ctm = gs_.ctm;
+    sub.gs_.ctm = sm_ctm;
     sub.gs_.clip.bbox = {0, 0, static_cast<double>(surf_->width), static_cast<double>(surf_->height)};
     sub.draw_form_xobject(g_obj, pdf::PdfObj::make_null(), depth + 1);
 
@@ -1914,6 +2704,9 @@ std::shared_ptr<comp::SoftMask> Interpreter::build_softmask(const pdf::PdfObj& s
             v = static_cast<float>(clamp01d(tout[0]));
         }
         sm->alpha[i] = v;
+    }
+    if (cacheable && cache_->smask_cache.size() < 64) {
+        cache_->smask_cache[cache_key] = sm;
     }
     return sm;
 }
@@ -1941,6 +2734,7 @@ void Interpreter::apply_extgstate(const pdf::PdfObj& gs_dict, const pdf::PdfObj&
         if (fa.is_array() && fa.arr->size() >= 2) {
             gs_.font = get_font_cached((*fa.arr)[0]);
             gs_.font_size = doc_.resolve((*fa.arr)[1]).as_num(12.0);
+            last_tf_name_.clear();
         }
     }
     if (auto* ca = gs_dict.dict_get("ca")) gs_.fill_alpha = static_cast<float>(clamp01d(doc_.resolve(*ca).as_num(1.0)));
@@ -1967,8 +2761,10 @@ void Interpreter::apply_extgstate(const pdf::PdfObj& gs_dict, const pdf::PdfObj&
         pdf::PdfObj smo = doc_.resolve(*sm);
         if (smo.is_name() && smo.sval == "None") {
             gs_.smask.reset();
+            gs_.pending_smask.reset();
         } else if (smo.is_dict()) {
-            gs_.smask = build_softmask(smo, depth + 1);
+            gs_.smask.reset();
+            gs_.pending_smask = std::make_shared<PendingSoftMask>(PendingSoftMask{smo, gs_.ctm, depth + 1});
         }
     }
 }
@@ -2007,6 +2803,7 @@ void Interpreter::draw_form_xobject(const pdf::PdfObj& form_obj, const pdf::PdfO
         }
     }
 
+    bool use_streaming_form = false;
     std::shared_ptr<std::vector<uint8_t>> stream_bytes;
     if (form_id > 0) {
         if (auto it = cache_->form_stream_cache.find(form_id); it != cache_->form_stream_cache.end()) {
@@ -2014,11 +2811,36 @@ void Interpreter::draw_form_xobject(const pdf::PdfObj& form_obj, const pdf::PdfO
         }
     }
     if (!stream_bytes) {
-        auto dec = doc_.decode_stream(*form_obj.stream, false, 64ULL * 1024 * 1024);
-        if (!dec.ok) return;
-        stream_bytes = std::make_shared<std::vector<uint8_t>>(std::move(dec.data));
-        if (form_id > 0 && stream_bytes->size() <= 4 * 1024 * 1024 && cache_->form_stream_cache.size() < 512) {
-            cache_->form_stream_cache[form_id] = stream_bytes;
+        // Check if this Form XObject is a huge single-Flate stream (e.g. abismo/helipuerto wrapped in a Form!)
+        pdf::PdfObj flt = doc_.dict_get_resolved(form_obj, "Filter");
+        bool is_single_flate = (flt.is_name() && (flt.sval == "FlateDecode" || flt.sval == "Fl"));
+        if (!is_single_flate && flt.is_array() && flt.arr->size() == 1) {
+            pdf::PdfObj f0 = doc_.resolve((*flt.arr)[0]);
+            is_single_flate = (f0.is_name() && (f0.sval == "FlateDecode" || f0.sval == "Fl"));
+        }
+        bool has_pred = false;
+        if (const pdf::PdfObj* dpo = form_obj.dict_get("DecodeParms")) {
+            pdf::PdfObj dp = doc_.resolve(*dpo);
+            if (dp.is_array() && !dp.arr->empty()) dp = doc_.resolve((*dp.arr)[0]);
+            if (dp.is_dict() && doc_.dict_get_resolved(dp, "Predictor").as_int(1) > 1) has_pred = true;
+        }
+        if (is_single_flate && !has_pred && !doc_.is_encrypted() &&
+            form_obj.stream->raw_length > 2ULL * 1024 * 1024) {
+            use_streaming_form = true;
+        } else {
+            auto dec = doc_.decode_stream(*form_obj.stream, false, 64ULL * 1024 * 1024);
+            if (!dec.ok) {
+                if (is_single_flate && !has_pred && !doc_.is_encrypted()) {
+                    use_streaming_form = true;
+                } else {
+                    return;
+                }
+            } else {
+                stream_bytes = std::make_shared<std::vector<uint8_t>>(std::move(dec.data));
+                if (form_id > 0 && stream_bytes->size() <= 4 * 1024 * 1024 && cache_->form_stream_cache.size() < 512) {
+                    cache_->form_stream_cache[form_id] = stream_bytes;
+                }
+            }
         }
     }
 
@@ -2036,18 +2858,201 @@ void Interpreter::draw_form_xobject(const pdf::PdfObj& form_obj, const pdf::PdfO
     // Memoizes repeated & recursive Forms (including Isolated Transparency Groups!)
     // Collapses 5^11 = 48.8M fractal rosette calls into ~22 Form renders!
     // ============================================================
-    if (form_id > 0 && has_bbox && !surf_->knockout) {
+    if (form_id > 0 && has_bbox && !surf_->knockout && !use_streaming_form) {
         double px_w = full_ctm.apply_vec(bbox.width(), 0.0).len();
         double px_h = full_ctm.apply_vec(0.0, bbox.height()).len();
         double max_px = std::max(px_w, px_h);
         if (max_px < 0.05) return; // Sub-1/20th pixel: invisible
 
+        // Non-group Forms may contain ExtGState (`gs`) setting Multiply/blend modes against the parent backdrop;
+        // baking them into an isolated offscreen pyramid would break non-Normal blends! Only cache isolated
+        // Transparency Groups, or non-group Forms confirmed free of `gs` and non-Normal parent blend.
+        auto form_has_gs = [&]() -> bool {
+            if (is_trans_group) return false;
+            pdf::PdfObj eg = doc_.dict_get_resolved(fres, "ExtGState");
+            if (eg.is_dict() && eg.dict && !eg.dict->empty()) return true;
+            return false;
+        };
         bool cache_eligible = ((is_trans_group && isolated && !knockout) ||
-                               (!is_trans_group && gs_.blend_mode == comp::BlendMode::Normal &&
-                                !gs_.smask && gs_.fill_alpha >= 0.9999f && gs_.stroke_alpha >= 0.9999f)) &&
+                               (!is_trans_group && !form_has_gs() &&
+                                gs_.blend_mode == comp::BlendMode::Normal &&
+                                !has_smask() && gs_.fill_alpha >= 0.9999f && gs_.stroke_alpha >= 0.9999f)) &&
                               gs_.stroke.dash_array.empty() &&
                               gs_.fill_cs->kind != color::ColorSpace::Kind::Pattern &&
                               gs_.stroke_cs->kind != color::ColorSpace::Kind::Pattern;
+
+        // Cross-page exact-resolution Form Bitmap Cache (e.g. pergamino shared border, letterheads, headers/footers!)
+        if (cache_eligible && max_px > 512.0 && max_px <= 4096.0 &&
+            (doc_.page_count() >= 4 || cache_->form_use_count[form_id] >= 1) &&
+            !surf_->knockout && surf_->shape.empty() && surf_->galpha.empty()) {
+            Rect full_dev = full_ctm.map_rect(bbox);
+            int fx0 = static_cast<int>(std::floor(full_dev.x0));
+            int fy0 = static_cast<int>(std::floor(full_dev.y0));
+            int fx1 = static_cast<int>(std::ceil(full_dev.x1));
+            int fy1 = static_cast<int>(std::ceil(full_dev.y1));
+            int bw_px = fx1 - fx0;
+            int bh_px = fy1 - fy0;
+            if (bw_px > 0 && bh_px > 0 && static_cast<int64_t>(bw_px) * bh_px <= 4'000'000LL) {
+                ++cache_->form_use_count[form_id];
+                auto mix = [](uint64_t h, uint64_t v) noexcept -> uint64_t {
+                    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                    return h;
+                };
+                auto qbits = [](double d) noexcept -> uint64_t {
+                    int64_t q = static_cast<int64_t>(std::llround(d * 65536.0));
+                    return static_cast<uint64_t>(q);
+                };
+                int base_ex = static_cast<int>(std::floor(full_ctm.e));
+                int base_ey = static_cast<int>(std::floor(full_ctm.f));
+                int frac_x = static_cast<int>(std::llround((full_ctm.e - base_ex) * 64.0));
+                int frac_y = static_cast<int>(std::llround((full_ctm.f - base_ey) * 64.0));
+                uint64_t bkey = mix(static_cast<uint64_t>(form_id), is_trans_group ? 1ULL : 0ULL);
+                bkey = mix(bkey, qbits(full_ctm.a));
+                bkey = mix(bkey, qbits(full_ctm.b));
+                bkey = mix(bkey, qbits(full_ctm.c));
+                bkey = mix(bkey, qbits(full_ctm.d));
+                bkey = mix(bkey, (static_cast<uint64_t>(frac_x & 0xFF) << 8) | static_cast<uint64_t>(frac_y & 0xFF));
+                bkey = mix(bkey, pack_rgba_u32(gs_.current_fill_rgba()));
+                bkey = mix(bkey, pack_rgba_u32(gs_.current_stroke_rgba()));
+                bkey = mix(bkey, qbits(gs_.stroke.width));
+
+                std::shared_ptr<FormBitmapEntry> bmp;
+                if (auto it = cache_->form_bitmaps.find(bkey); it != cache_->form_bitmaps.end()) {
+                    bmp = it->second;
+                } else {
+                    cache_->enforce_memory_epoch();
+                    comp::Surface form_surf;
+                    form_surf.init(bw_px, bh_px, PremulRGBA::clear());
+                    Mat shift_ctm = full_ctm;
+                    shift_ctm.e -= static_cast<double>(fx0);
+                    shift_ctm.f -= static_cast<double>(fy0);
+                    Interpreter sub(doc_, form_surf, shift_ctm, budget_, cache_);
+                    sub.gs_ = gs_;
+                    sub.gs_.ctm = shift_ctm;
+                    sub.gs_.smask.reset();
+                    sub.gs_.pending_smask.reset();
+                    if (is_trans_group) {
+                        sub.gs_.fill_alpha = 1.0f;
+                        sub.gs_.stroke_alpha = 1.0f;
+                        sub.gs_.blend_mode = comp::BlendMode::Normal;
+                    }
+                    sub.gs_.clip.bbox = {0.0, 0.0, static_cast<double>(bw_px), static_cast<double>(bh_px)};
+                    sub.gs_.clip.has_mask = false;
+                    sub.gs_.clip.mask.reset();
+                    sub.gs_.clip.empty = false;
+                    // Clip to Form /BBox in shifted space (fast exact axis-aligned path avoids 46 MB mask alloc!)
+                    {
+                        Vec2 c0 = shift_ctm.apply(bbox.x0, bbox.y0);
+                        Vec2 c1 = shift_ctm.apply(bbox.x1, bbox.y0);
+                        Vec2 c2 = shift_ctm.apply(bbox.x1, bbox.y1);
+                        Vec2 c3 = shift_ctm.apply(bbox.x0, bbox.y1);
+                        constexpr double CEPS = 1e-4;
+                        bool ah = (std::abs(c0.y - c1.y) < CEPS && std::abs(c1.x - c2.x) < CEPS &&
+                                   std::abs(c2.y - c3.y) < CEPS && std::abs(c3.x - c0.x) < CEPS);
+                        bool av = (std::abs(c0.x - c1.x) < CEPS && std::abs(c1.y - c2.y) < CEPS &&
+                                   std::abs(c2.x - c3.x) < CEPS && std::abs(c3.y - c0.y) < CEPS);
+                        double bx0 = std::min({c0.x, c1.x, c2.x, c3.x});
+                        double bx1 = std::max({c0.x, c1.x, c2.x, c3.x});
+                        double by0 = std::min({c0.y, c1.y, c2.y, c3.y});
+                        double by1 = std::max({c0.y, c1.y, c2.y, c3.y});
+                        auto is_int_or_outside = [](double v, double lo, double hi) noexcept {
+                            return v <= lo + 1e-4 || v >= hi - 1e-4 || std::abs(v - std::round(v)) < 1e-4;
+                        };
+                        if ((ah || av) &&
+                            is_int_or_outside(bx0, 0.0, static_cast<double>(bw_px)) &&
+                            is_int_or_outside(bx1, 0.0, static_cast<double>(bw_px)) &&
+                            is_int_or_outside(by0, 0.0, static_cast<double>(bh_px)) &&
+                            is_int_or_outside(by1, 0.0, static_cast<double>(bh_px))) {
+                            sub.gs_.clip.bbox = sub.gs_.clip.bbox.intersect({bx0, by0, bx1, by1});
+                            if (sub.gs_.clip.bbox.is_empty()) sub.gs_.clip.empty = true;
+                        } else {
+                            raster::Path bp;
+                            bp.add_rect(bbox.x0, bbox.y0, bbox.width(), bbox.height());
+                            raster::CoverageMask cov;
+                            raster::rasterize_fill(bp, shift_ctm, raster::FillRule::NonZero,
+                                                   bw_px, bh_px, sub.gs_.clip.bbox, cov);
+                            comp::clip_intersect(sub.gs_.clip, cov, bw_px, bh_px);
+                        }
+                    }
+                    sub.active_forms_ = active_forms_;
+                    sub.active_patterns_ = active_patterns_;
+                    sub.active_type3_ = active_type3_;
+                    if (!sub.gs_.clip.empty) sub.run_stream(*stream_bytes, fres, depth + 1);
+                    sub.flush_pending_fills();
+                    sub.flush_clip_chain();
+                    sub.flush_micro_dash();
+
+                    bmp = std::make_shared<FormBitmapEntry>();
+                    bmp->width = bw_px;
+                    bmp->height = bh_px;
+                    bmp->off_x = fx0 - base_ex;
+                    bmp->off_y = fy0 - base_ey;
+                    bmp->pixels = std::move(form_surf.pixels);
+                    bmp->row_x0.resize(static_cast<size_t>(bh_px), bw_px);
+                    bmp->row_x1.resize(static_cast<size_t>(bh_px), 0);
+                    for (int y = 0; y < bh_px; ++y) {
+                        const PremulRGBA* r = bmp->pixels.data() + static_cast<size_t>(y) * bw_px;
+                        int x_first = 0;
+                        while (x_first < bw_px && r[x_first].a <= 0.0f) ++x_first;
+                        if (x_first < bw_px) {
+                            int x_last = bw_px;
+                            while (x_last > x_first && r[x_last - 1].a <= 0.0f) --x_last;
+                            bmp->row_x0[static_cast<size_t>(y)] = x_first;
+                            bmp->row_x1[static_cast<size_t>(y)] = x_last;
+                        }
+                    }
+                    cache_->heavy_cache_bytes += bmp->pixels.size() * sizeof(PremulRGBA);
+                    cache_->form_bitmaps[bkey] = bmp;
+                }
+
+                // Blit cached FormBitmapEntry using tight non-empty row spans!
+                int dst_ox = base_ex + bmp->off_x;
+                int dst_oy = base_ey + bmp->off_y;
+                int x0 = std::clamp(std::max(dst_ox, static_cast<int>(std::floor(gs_.clip.bbox.x0))), 0, surf_->width);
+                int y0 = std::clamp(std::max(dst_oy, static_cast<int>(std::floor(gs_.clip.bbox.y0))), 0, surf_->height);
+                int x1 = std::clamp(std::min(dst_ox + bmp->width, static_cast<int>(std::ceil(gs_.clip.bbox.x1))), 0, surf_->width);
+                int y1 = std::clamp(std::min(dst_oy + bmp->height, static_cast<int>(std::ceil(gs_.clip.bbox.y1))), 0, surf_->height);
+                if (x0 < x1 && y0 < y1) {
+                    const float* clip_m = (gs_.clip.has_mask && gs_.clip.mask) ? gs_.clip.mask->data() : nullptr;
+                    const comp::SoftMask* sm_ptr = get_smask();
+                    const float* sm_m = (sm_ptr && sm_ptr->width == surf_->width && sm_ptr->height == surf_->height)
+                                        ? sm_ptr->alpha.data() : nullptr;
+                    const float grp_a = is_trans_group ? gs_.fill_alpha : 1.0f;
+                    const comp::BlendMode bm = is_trans_group ? gs_.blend_mode : comp::BlendMode::Normal;
+                    const bool fast_over = (bm == comp::BlendMode::Normal && !clip_m && !sm_m);
+
+                    auto blit_row = [&](size_t ridx) {
+                        int dy = y0 + static_cast<int>(ridx);
+                        int sy = dy - dst_oy;
+                        int rx0 = std::max(x0, dst_ox + bmp->row_x0[static_cast<size_t>(sy)]);
+                        int rx1 = std::min(x1, dst_ox + bmp->row_x1[static_cast<size_t>(sy)]);
+                        if (rx0 >= rx1) return;
+                        PremulRGBA* drow = surf_->pixels.data() + static_cast<size_t>(dy) * surf_->width;
+                        const PremulRGBA* srow = bmp->pixels.data() + static_cast<size_t>(sy) * bmp->width;
+                        if (fast_over) {
+                            simd::blend_premul_over_span(drow + rx0, srow + (rx0 - dst_ox), rx1 - rx0, grp_a);
+                        } else {
+                            size_t row_off = static_cast<size_t>(dy) * surf_->width;
+                            for (int dx = rx0; dx < rx1; ++dx) {
+                                PremulRGBA sp = srow[dx - dst_ox];
+                                if (sp.a <= 1e-6f) continue;
+                                float cm = clip_m ? clip_m[row_off + dx] : 1.0f;
+                                if (sm_m) cm *= sm_m[row_off + dx];
+                                if (cm <= 0.0f) continue;
+                                RGBA src{clamp01(sp.r / sp.a), clamp01(sp.g / sp.a), clamp01(sp.b / sp.a), clamp01(sp.a * grp_a)};
+                                drow[dx] = comp::blend_pixel(drow[dx], src, cm, bm);
+                            }
+                        }
+                    };
+                    if (static_cast<int64_t>(x1 - x0) * (y1 - y0) >= 65536) {
+                        ThreadPool::global().parallel_for(static_cast<size_t>(y1 - y0), blit_row);
+                    } else {
+                        for (int r = 0; r < y1 - y0; ++r) blit_row(static_cast<size_t>(r));
+                    }
+                }
+                return;
+            }
+        }
         if (cache_eligible && max_px <= 512.0) {
             int uses = ++cache_->form_use_count[form_id];
             bool enough_uses = is_trans_group ? (uses >= 2 || (depth >= 2 && max_px <= 256.0))
@@ -2081,6 +3086,7 @@ void Interpreter::draw_form_xobject(const pdf::PdfObj& form_obj, const pdf::PdfO
                     sub.gs_ = gs_;
                     sub.gs_.ctm = cell_mat;
                     sub.gs_.smask.reset();
+                    sub.gs_.pending_smask.reset();
                     if (is_trans_group) {
                         sub.gs_.fill_alpha = 1.0f;
                         sub.gs_.stroke_alpha = 1.0f;
@@ -2119,8 +3125,9 @@ void Interpreter::draw_form_xobject(const pdf::PdfObj& form_obj, const pdf::PdfO
                         double sub_foot = foot * inv_S;
 
                         const float* clip_m = (gs_.clip.has_mask && gs_.clip.mask) ? gs_.clip.mask->data() : nullptr;
-                        const float* sm_m = (gs_.smask && gs_.smask->width == surf_->width && gs_.smask->height == surf_->height)
-                                            ? gs_.smask->alpha.data() : nullptr;
+                        const comp::SoftMask* sm_ptr = get_smask();
+                        const float* sm_m = (sm_ptr && sm_ptr->width == surf_->width && sm_ptr->height == surf_->height)
+                                            ? sm_ptr->alpha.data() : nullptr;
                         const float grp_a = is_trans_group ? gs_.fill_alpha : 1.0f;
                         const comp::BlendMode bm = is_trans_group ? gs_.blend_mode : comp::BlendMode::Normal;
                         const auto& pyr = entry->pyr;
@@ -2181,20 +3188,54 @@ void Interpreter::draw_form_xobject(const pdf::PdfObj& form_obj, const pdf::PdfO
     GState saved = gs_;
     Mat saved_p2d = page_to_dev_;
     raster::Path saved_path = std::move(path_);
+    std::string saved_tf_name = std::move(last_tf_name_);
+    last_tf_name_.clear();
     path_.clear();
 
     gs_.ctm = full_ctm;
     // Patterns invoked inside a Form XObject resolve against the Form's initial CTM
     page_to_dev_ = gs_.ctm;
 
-    // Clip to Form /BBox (in form space!)
+    // Clip to Form /BBox (in form space!) — fast exact axis-aligned path avoids 46 MB mask alloc on 4K zoom!
     if (has_bbox) {
-        raster::Path bp;
-        bp.add_rect(bbox.x0, bbox.y0, bbox.width(), bbox.height());
-        raster::CoverageMask cov;
-        raster::rasterize_fill(bp, gs_.ctm, raster::FillRule::NonZero,
-                               surf_->width, surf_->height, gs_.clip.bbox, cov);
-        comp::clip_intersect(gs_.clip, cov, surf_->width, surf_->height);
+        Vec2 c0 = gs_.ctm.apply(bbox.x0, bbox.y0);
+        Vec2 c1 = gs_.ctm.apply(bbox.x1, bbox.y0);
+        Vec2 c2 = gs_.ctm.apply(bbox.x1, bbox.y1);
+        Vec2 c3 = gs_.ctm.apply(bbox.x0, bbox.y1);
+        constexpr double CEPS = 1e-4;
+        bool ah = (std::abs(c0.y - c1.y) < CEPS && std::abs(c1.x - c2.x) < CEPS &&
+                   std::abs(c2.y - c3.y) < CEPS && std::abs(c3.x - c0.x) < CEPS);
+        bool av = (std::abs(c0.x - c1.x) < CEPS && std::abs(c1.y - c2.y) < CEPS &&
+                   std::abs(c2.x - c3.x) < CEPS && std::abs(c3.y - c0.y) < CEPS);
+        double bx0 = std::min({c0.x, c1.x, c2.x, c3.x});
+        double bx1 = std::max({c0.x, c1.x, c2.x, c3.x});
+        double by0 = std::min({c0.y, c1.y, c2.y, c3.y});
+        double by1 = std::max({c0.y, c1.y, c2.y, c3.y});
+        auto is_int_or_outside = [](double v, double lo, double hi) noexcept {
+            return v <= lo || v >= hi || std::abs(v - std::round(v)) < 1e-4;
+        };
+        auto snap_int = [](double v) noexcept {
+            return (std::abs(v - std::round(v)) < 1e-4) ? std::round(v) : v;
+        };
+        if ((ah || av) &&
+            is_int_or_outside(bx0, gs_.clip.bbox.x0, gs_.clip.bbox.x1) &&
+            is_int_or_outside(bx1, gs_.clip.bbox.x0, gs_.clip.bbox.x1) &&
+            is_int_or_outside(by0, gs_.clip.bbox.y0, gs_.clip.bbox.y1) &&
+            is_int_or_outside(by1, gs_.clip.bbox.y0, gs_.clip.bbox.y1)) {
+            gs_.clip.bbox = gs_.clip.bbox.intersect({snap_int(bx0), snap_int(by0), snap_int(bx1), snap_int(by1)});
+            if (gs_.clip.bbox.is_empty()) {
+                gs_.clip.empty = true;
+                gs_.clip.has_mask = false;
+                gs_.clip.mask.reset();
+            }
+        } else {
+            raster::Path bp;
+            bp.add_rect(bbox.x0, bbox.y0, bbox.width(), bbox.height());
+            raster::CoverageMask cov;
+            raster::rasterize_fill(bp, gs_.ctm, raster::FillRule::NonZero,
+                                   surf_->width, surf_->height, gs_.clip.bbox, cov);
+            comp::clip_intersect(gs_.clip, cov, surf_->width, surf_->height);
+        }
     }
 
     if (!gs_.clip.empty) {
@@ -2203,22 +3244,29 @@ void Interpreter::draw_form_xobject(const pdf::PdfObj& form_obj, const pdf::PdfO
             comp::Surface gsurf;
             gsurf.isolated = isolated;
             gsurf.knockout = knockout;
+            // ISO 32000 §11.4.6: inside a knockout parent group, a nested child group sees the outer
+            // knockout group's INITIAL backdrop (ignoring prior objects painted in the outer group)!
+            const auto& parent_bg = (surf_->knockout && !surf_->init_backdrop.empty())
+                                        ? surf_->init_backdrop
+                                        : surf_->pixels;
             if (isolated) {
                 gsurf.init(surf_->width, surf_->height, PremulRGBA::clear());
             } else {
                 gsurf.width = surf_->width;
                 gsurf.height = surf_->height;
-                gsurf.pixels = surf_->pixels;
-                gsurf.init_backdrop = surf_->pixels;
+                gsurf.pixels = parent_bg;
+                gsurf.init_backdrop = parent_bg;
             }
-            if (knockout) {
-                gsurf.init_backdrop = gsurf.pixels;
+            if (knockout || surf_->knockout || !isolated) {
+                if (knockout) gsurf.init_backdrop = gsurf.pixels;
                 gsurf.shape.assign(gsurf.pixels.size(), 0.0f);
+                if (!isolated) gsurf.galpha.assign(gsurf.pixels.size(), 0.0f);
             }
 
             comp::Surface* prev_surf = surf_;
             float grp_alpha = gs_.fill_alpha;
             comp::BlendMode grp_bm = gs_.blend_mode;
+            (void)get_smask();
             auto grp_smask = gs_.smask;
 
             // Inside group, alpha/BM/SMask reset to defaults!
@@ -2226,20 +3274,34 @@ void Interpreter::draw_form_xobject(const pdf::PdfObj& form_obj, const pdf::PdfO
             gs_.stroke_alpha = 1.0f;
             gs_.blend_mode = comp::BlendMode::Normal;
             gs_.smask.reset();
+            gs_.pending_smask.reset();
             surf_ = &gsurf;
 
-            run_stream(*stream_bytes, fres, depth + 1);
+            if (use_streaming_form) {
+                std::vector<uint8_t> tmp_dec;
+                auto raw = doc_.raw_stream_view(*form_obj.stream, tmp_dec);
+                run_stream_inflate(raw, fres, depth + 1);
+            } else {
+                run_stream(*stream_bytes, fres, depth + 1);
+            }
 
             surf_ = prev_surf;
             comp::composite_group(*surf_, gsurf, grp_alpha, grp_bm, gs_.clip, grp_smask.get());
         } else {
-            run_stream(*stream_bytes, fres, depth + 1);
+            if (use_streaming_form) {
+                std::vector<uint8_t> tmp_dec;
+                auto raw = doc_.raw_stream_view(*form_obj.stream, tmp_dec);
+                run_stream_inflate(raw, fres, depth + 1);
+            } else {
+                run_stream(*stream_bytes, fres, depth + 1);
+            }
         }
     }
 
     gs_ = std::move(saved);
     page_to_dev_ = saved_p2d;
     path_ = std::move(saved_path);
+    last_tf_name_ = std::move(saved_tf_name);
 }
 
 void Interpreter::draw_image_xobject(const pdf::PdfObj& img_obj, const pdf::PdfObj& resources,
@@ -2261,11 +3323,11 @@ void Interpreter::draw_image_xobject(const pdf::PdfObj& img_obj, const pdf::PdfO
 
     int64_t iw = get_k("Width", "W").as_int(0);
     int64_t ih = get_k("Height", "H").as_int(0);
-    if (iw <= 0 || ih <= 0 || iw > 100000 || ih > 100000) return; // defeats ancho_gigante!
+    if (iw <= 0 || ih <= 0 || iw > 262144 || ih > 262144) return; // defeats ancho_gigante!
 
     bool is_mask = get_k("ImageMask", "IM").as_bool(false);
     int bpc = is_mask ? 1 : static_cast<int>(get_k("BitsPerComponent", "BPC").as_int(8));
-    if (bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16) return;
+    bool valid_raw_bpc = (bpc == 1 || bpc == 2 || bpc == 4 || bpc == 8 || bpc == 16);
 
     // Unit square [0,1]x[0,1] mapped by CTM into device space
     Rect dev_bb = gs_.ctm.map_rect({0, 0, 1, 1}).intersect(gs_.clip.bbox);
@@ -2278,11 +3340,16 @@ void Interpreter::draw_image_xobject(const pdf::PdfObj& img_obj, const pdf::PdfO
     Mat inv_ctm;
     if (!gs_.ctm.invert(inv_ctm)) return;
 
-    // ColorSpace
+    // ColorSpace (ISO 32000 §8.9.7: /G, /RGB, /CMYK, /I are only abbreviations inside inline images!)
     std::shared_ptr<color::ColorSpace> cs = color::make_device_gray();
+    bool has_explicit_cs = false;
     if (!is_mask) {
         pdf::PdfObj cso = get_k("ColorSpace", "CS");
-        if (!cso.is_null()) cs = get_cs_cached(cso, resources);
+        if (!cso.is_null()) {
+            cs = is_inline ? color::parse_colorspace(doc_, cso, &resources, 0, true)
+                           : get_cs_cached(cso, resources);
+            has_explicit_cs = true;
+        }
     }
 
     // Decode array
@@ -2299,8 +3366,8 @@ void Interpreter::draw_image_xobject(const pdf::PdfObj& img_obj, const pdf::PdfO
     // the full 6.4 GB buffer — we stream row batches through InflateStream + PNG
     // unfilter directly into an exact area-weighted downsampled buffer!
     // ============================================================
-    uint64_t raw_uncomp_bytes = (static_cast<uint64_t>(iw) * ih * cs->n_comps * bpc + 7) / 8;
-    if (!is_inline && img_obj.is_stream() && raw_uncomp_bytes > 64ULL * 1024 * 1024) {
+    uint64_t raw_uncomp_bytes = valid_raw_bpc ? ((static_cast<uint64_t>(iw) * ih * cs->n_comps * bpc + 7) / 8) : 0;
+    if (valid_raw_bpc && !is_inline && img_obj.is_stream() && raw_uncomp_bytes > 64ULL * 1024 * 1024) {
         pdf::PdfObj flt = doc_.dict_get_resolved(img_obj, "Filter");
         std::string fname;
         bool single_flt = true;
@@ -2397,7 +3464,7 @@ void Interpreter::draw_image_xobject(const pdf::PdfObj& img_obj, const pdf::PdfO
             std::vector<uint8_t> tmp_dec;
             auto raw_span = doc_.raw_stream_view(*img_obj.stream, tmp_dec);
             const size_t stride = row_bytes + (is_png_pred ? 1 : 0);
-            constexpr int BATCH_ROWS = 32;
+            constexpr int BATCH_ROWS = 128;
             const bool raw_is_mmap = tmp_dec.empty() && !raw_span.empty();
 
             // Double-buffered producer/consumer pipeline: overlaps InflateStream on dedicated thread
@@ -2414,63 +3481,121 @@ void Interpreter::draw_image_xobject(const pdf::PdfObj& img_obj, const pdf::PdfO
             slots[1].buf.resize(stride * BATCH_ROWS);
             std::mutex pipe_mtx;
             std::condition_variable pipe_cv;
+            bool stop_prod = false;
 
             std::thread producer([&]() {
-                filters::InflateStream inf;
-                if (!fname.empty()) inf.reset(raw_span);
-                size_t raw_pos = 0;
-                size_t madv_done = 0;
                 int cur = 0;
-                for (int64_t sy_base = 0; sy_base < ih; sy_base += BATCH_ROWS) {
+                try {
+                    size_t raw_pos = 0;
+                    size_t madv_done = 0;
+                    int64_t cur_sy = 0;
+                    size_t slot_fill = 0;
+
+                    auto flush_slot = [&](int nrows) -> bool {
+                        {
+                            std::lock_guard<std::mutex> lk(pipe_mtx);
+                            if (stop_prod) return false;
+                            slots[cur].actual_rows = nrows;
+                            slots[cur].sy_base = cur_sy;
+                            slots[cur].eof = false;
+                            slots[cur].ready = true;
+                        }
+                        pipe_cv.notify_one();
+                        cur_sy += nrows;
+                        cur ^= 1;
+                        slot_fill = 0;
+                        {
+                            std::unique_lock<std::mutex> lk(pipe_mtx);
+                            pipe_cv.wait(lk, [&]() { return !slots[cur].ready || stop_prod; });
+                            if (stop_prod) return false;
+                        }
+                        return true;
+                    };
+
                     {
                         std::unique_lock<std::mutex> lk(pipe_mtx);
-                        pipe_cv.wait(lk, [&]() { return !slots[cur].ready; });
+                        pipe_cv.wait(lk, [&]() { return !slots[cur].ready || stop_prod; });
+                        if (stop_prod) return;
                     }
-                    int nrows = static_cast<int>(std::min<int64_t>(BATCH_ROWS, ih - sy_base));
-                    size_t want_bytes = static_cast<size_t>(nrows) * stride;
-                    size_t got = 0;
-                    if (!fname.empty()) {
-                        got = inf.read(slots[cur].buf.data(), want_bytes);
-                        if (raw_is_mmap) {
-                            size_t consumed = inf.bytes_consumed();
-                            if (consumed >= madv_done + 16ULL * 1024 * 1024) {
-                                static const uintptr_t pg_mask = []() noexcept -> uintptr_t {
-                                    long ps = ::sysconf(_SC_PAGESIZE);
-                                    return (ps > 0) ? static_cast<uintptr_t>(ps - 1) : 4095ULL;
-                                }();
-                                uintptr_t a0 = (reinterpret_cast<uintptr_t>(raw_span.data() + madv_done) + pg_mask) & ~pg_mask;
-                                uintptr_t a1 = reinterpret_cast<uintptr_t>(raw_span.data() + consumed) & ~pg_mask;
-                                if (a1 > a0) ::madvise(reinterpret_cast<void*>(a0), a1 - a0, MADV_DONTNEED);
+
+                    bool ran_par = false;
+                    bool emitted_any = false;
+                    if (!fname.empty() && raw_span.size() >= 2ULL * 1024 * 1024 && ThreadPool::global().num_threads() > 1) {
+                        // Speculative Parallel Deflate feeding bounded row batches (~6x faster gigapixel, < 100 MB RSS!)
+                        ran_par = filters::inflate_parallel_streaming(raw_span, [&](std::span<const uint8_t> chunk, size_t consumed) -> bool {
+                            if (!chunk.empty()) emitted_any = true;
+                            size_t off = 0;
+                            while (off < chunk.size() && cur_sy < ih) {
+                                int64_t rem_rows = ih - cur_sy;
+                                int target_rows = static_cast<int>(std::min<int64_t>(BATCH_ROWS, rem_rows));
+                                size_t target_bytes = static_cast<size_t>(target_rows) * stride;
+                                size_t take = std::min(chunk.size() - off, target_bytes - slot_fill);
+                                std::memcpy(slots[cur].buf.data() + slot_fill, chunk.data() + off, take);
+                                slot_fill += take;
+                                off += take;
+                                if (slot_fill == target_bytes) {
+                                    if (!flush_slot(target_rows)) return false;
+                                }
+                            }
+                            if (raw_is_mmap && consumed >= madv_done + 48ULL * 1024 * 1024) {
+                                size_t fbase = img_obj.stream->file_offset;
+                                doc_.release_file_pages(fbase + madv_done, fbase + consumed);
                                 madv_done = consumed;
                             }
+                            return cur_sy < ih;
+                        }, 48ULL * 1024 * 1024);
+                        if (ran_par && slot_fill >= stride && cur_sy < ih) {
+                            int act = static_cast<int>(std::min<int64_t>(slot_fill / stride, ih - cur_sy));
+                            if (act > 0) (void)flush_slot(act);
                         }
-                    } else {
-                        size_t avail = raw_span.size() - raw_pos;
-                        got = std::min(want_bytes, avail);
-                        if (got > 0) std::memcpy(slots[cur].buf.data(), raw_span.data() + raw_pos, got);
-                        raw_pos += got;
                     }
-                    int act = static_cast<int>(got / stride);
-                    {
-                        std::lock_guard<std::mutex> lk(pipe_mtx);
-                        slots[cur].actual_rows = act;
-                        slots[cur].sy_base = sy_base;
-                        slots[cur].eof = (act <= 0);
-                        slots[cur].ready = true;
+                    if (!ran_par && !emitted_any) {
+                        filters::InflateStream inf;
+                        if (!fname.empty()) inf.reset(raw_span);
+                        for (int64_t sy_base = 0; sy_base < ih; sy_base += BATCH_ROWS) {
+                            int nrows = static_cast<int>(std::min<int64_t>(BATCH_ROWS, ih - sy_base));
+                            size_t want_bytes = static_cast<size_t>(nrows) * stride;
+                            size_t got = 0;
+                            if (!fname.empty()) {
+                                got = inf.read(slots[cur].buf.data(), want_bytes);
+                                if (raw_is_mmap) {
+                                    size_t consumed = inf.bytes_consumed();
+                                    if (consumed >= madv_done + 16ULL * 1024 * 1024) {
+                                        size_t fbase = img_obj.stream->file_offset;
+                                        doc_.release_file_pages(fbase + madv_done, fbase + consumed);
+                                        madv_done = consumed;
+                                    }
+                                }
+                            } else {
+                                size_t avail = raw_span.size() - raw_pos;
+                                got = std::min(want_bytes, avail);
+                                if (got > 0) std::memcpy(slots[cur].buf.data(), raw_span.data() + raw_pos, got);
+                                raw_pos += got;
+                            }
+                            int act = static_cast<int>(got / stride);
+                            if (act <= 0) break;
+                            if (!flush_slot(act)) break;
+                        }
                     }
-                    pipe_cv.notify_one();
-                    if (act <= 0) return;
-                    cur ^= 1;
+                } catch (...) {
                 }
                 {
                     std::unique_lock<std::mutex> lk(pipe_mtx);
-                    pipe_cv.wait(lk, [&]() { return !slots[cur].ready; });
+                    pipe_cv.wait(lk, [&]() { return !slots[cur].ready || stop_prod; });
                     slots[cur].actual_rows = 0;
                     slots[cur].eof = true;
                     slots[cur].ready = true;
                 }
                 pipe_cv.notify_one();
             });
+            struct ImgProdGuard {
+                std::mutex& m; std::condition_variable& cv; bool& stop; std::thread& t;
+                ~ImgProdGuard() {
+                    { std::lock_guard<std::mutex> lk(m); stop = true; }
+                    cv.notify_one();
+                    if (t.joinable()) t.join();
+                }
+            } img_pguard{pipe_mtx, pipe_cv, stop_prod, producer};
 
             std::vector<uint8_t> prev_row(row_bytes, 0);
             std::vector<double> row_hsum(static_cast<size_t>(BATCH_ROWS) * ds_w * 4);
@@ -2504,10 +3629,48 @@ void Interpreter::draw_image_xobject(const pdf::PdfObj& img_obj, const pdf::PdfO
                 }
 
                 const size_t px_off = is_png_pred ? 1 : 0;
+                const bool default_dec = decode_arr.empty();
+                const bool fast_rgb8 = (bpc == 8 && nc == 3 && cs->kind == color::ColorSpace::Kind::DeviceRGB && default_dec);
+                const bool fast_gray8 = (bpc == 8 && nc == 1 && cs->kind == color::ColorSpace::Kind::DeviceGray && default_dec);
+                const bool is_tiff_pred = (pp.predictor == 2);
+                const double inv_max_s = (bpc >= 16) ? (1.0 / 65535.0) : (1.0 / static_cast<double>((1u << bpc) - 1u));
+                const bool is_indexed = (cs->kind == color::ColorSpace::Kind::Indexed);
+
                 ThreadPool::global().parallel_for(static_cast<size_t>(actual_rows), [&](size_t r) {
-                    const uint8_t* p = batch_ptr + r * stride + px_off;
+                    uint8_t* p_mut = batch_ptr + r * stride + px_off;
+                    if (is_tiff_pred) {
+                        if (bpc == 8) {
+                            for (size_t i = static_cast<size_t>(nc); i < row_bytes; ++i) {
+                                p_mut[i] = static_cast<uint8_t>(p_mut[i] + p_mut[i - nc]);
+                            }
+                        } else if (bpc == 16) {
+                            size_t stride16 = static_cast<size_t>(nc) * 2;
+                            for (size_t i = stride16; i + 1 < row_bytes; i += 2) {
+                                uint16_t cur = static_cast<uint16_t>((p_mut[i] << 8) | p_mut[i + 1]);
+                                uint16_t prv = static_cast<uint16_t>((p_mut[i - stride16] << 8) | p_mut[i - stride16 + 1]);
+                                uint16_t sum = static_cast<uint16_t>(cur + prv);
+                                p_mut[i] = static_cast<uint8_t>(sum >> 8);
+                                p_mut[i + 1] = static_cast<uint8_t>(sum & 0xFF);
+                            }
+                        } else if (bpc == 1 || bpc == 2 || bpc == 4) {
+                            uint32_t mask = (1u << bpc) - 1u;
+                            uint32_t prev_c[32]{};
+                            int total_s = static_cast<int>(iw) * nc;
+                            int ppb = 8 / bpc;
+                            for (int si = 0; si < total_s; ++si) {
+                                int byte_i = si / ppb;
+                                int shift = 8 - bpc - (si % ppb) * bpc;
+                                uint32_t v = (static_cast<uint32_t>(p_mut[byte_i]) >> shift) & mask;
+                                int ci = si % nc;
+                                uint32_t nv = (v + prev_c[ci]) & mask;
+                                prev_c[ci] = nv;
+                                p_mut[byte_i] = static_cast<uint8_t>((p_mut[byte_i] & ~(mask << shift)) | (nv << shift));
+                            }
+                        }
+                    }
+                    const uint8_t* p = p_mut;
                     double* out_r = row_hsum.data() + r * static_cast<size_t>(ds_w) * 4;
-                    if (bpc == 8 && nc == 3) {
+                    if (fast_rgb8) {
                         for (int dx = 0; dx < ds_w; ++dx) {
                             const SpanX& sp = spans_x[static_cast<size_t>(dx)];
                             uint32_t sr = 0, sg = 0, sb = 0;
@@ -2531,7 +3694,7 @@ void Interpreter::draw_image_xobject(const pdf::PdfObj& img_obj, const pdf::PdfO
                             double* d = out_r + static_cast<size_t>(dx) * 4;
                             d[0] = r_acc; d[1] = g_acc; d[2] = b_acc; d[3] = w_acc;
                         }
-                    } else if (bpc == 8 && nc == 1) {
+                    } else if (fast_gray8) {
                         for (int dx = 0; dx < ds_w; ++dx) {
                             const SpanX& sp = spans_x[static_cast<size_t>(dx)];
                             uint32_t sv = 0;
@@ -2542,6 +3705,77 @@ void Interpreter::draw_image_xobject(const pdf::PdfObj& img_obj, const pdf::PdfO
                             if (sp.right_idx >= 0) { v_acc += sp.w_right * p[sp.right_idx]; w_acc += sp.w_right; }
                             double* d = out_r + static_cast<size_t>(dx) * 4;
                             d[0] = v_acc; d[1] = v_acc; d[2] = v_acc; d[3] = w_acc;
+                        }
+                    } else {
+                        // General streaming pixel decoder for Indexed, CMYK, Lab, Separation, DeviceN, ICC, 1/2/4/8/16 bpc, /Decode
+                        double eff_dec[32]{};
+                        for (int c = 0; c < nc && c < 16; ++c) {
+                            if (static_cast<int>(decode_arr.size()) >= 2 * (c + 1)) {
+                                eff_dec[2 * c] = decode_arr[2 * c];
+                                eff_dec[2 * c + 1] = decode_arr[2 * c + 1];
+                            } else if (is_indexed) {
+                                eff_dec[2 * c] = 0.0;
+                                eff_dec[2 * c + 1] = static_cast<double>((1ULL << bpc) - 1ULL);
+                            } else if (cs->kind == color::ColorSpace::Kind::Lab && c == 0) {
+                                eff_dec[2 * c] = 0.0;
+                                eff_dec[2 * c + 1] = 100.0;
+                            } else if (cs->kind == color::ColorSpace::Kind::Lab && c > 0) {
+                                eff_dec[2 * c] = (c == 1) ? cs->lab_range[0] : cs->lab_range[2];
+                                eff_dec[2 * c + 1] = (c == 1) ? cs->lab_range[1] : cs->lab_range[3];
+                            } else {
+                                eff_dec[2 * c] = 0.0;
+                                eff_dec[2 * c + 1] = 1.0;
+                            }
+                        }
+                        auto sample_rgb = [&](int sx, float& rr, float& gg, float& bb) {
+                            double comps[16]{};
+                            if (bpc == 8) {
+                                const uint8_t* q = p + static_cast<size_t>(sx) * nc;
+                                for (int c = 0; c < nc && c < 16; ++c) {
+                                    double raw = static_cast<double>(q[c]);
+                                    comps[c] = eff_dec[2 * c] + (raw * inv_max_s) * (eff_dec[2 * c + 1] - eff_dec[2 * c]);
+                                }
+                            } else if (bpc == 16) {
+                                const uint8_t* q = p + static_cast<size_t>(sx) * nc * 2;
+                                for (int c = 0; c < nc && c < 16; ++c) {
+                                    double raw = static_cast<double>((static_cast<uint16_t>(q[2 * c]) << 8) | q[2 * c + 1]);
+                                    comps[c] = eff_dec[2 * c] + (raw * inv_max_s) * (eff_dec[2 * c + 1] - eff_dec[2 * c]);
+                                }
+                            } else {
+                                int ppb = 8 / bpc;
+                                uint32_t mask = (1u << bpc) - 1u;
+                                for (int c = 0; c < nc && c < 16; ++c) {
+                                    size_t si = static_cast<size_t>(sx) * nc + c;
+                                    int shift = 8 - bpc - static_cast<int>(si % ppb) * bpc;
+                                    double raw = static_cast<double>((p[si / ppb] >> shift) & mask);
+                                    comps[c] = eff_dec[2 * c] + (raw * inv_max_s) * (eff_dec[2 * c + 1] - eff_dec[2 * c]);
+                                }
+                            }
+                            cs->to_rgb(comps, rr, gg, bb);
+                        };
+                        for (int dx = 0; dx < ds_w; ++dx) {
+                            const SpanX& sp = spans_x[static_cast<size_t>(dx)];
+                            double r_acc = 0.0, g_acc = 0.0, b_acc = 0.0;
+                            double w_acc = static_cast<double>(sp.i1 - sp.i0);
+                            for (int sx = sp.i0; sx < sp.i1; ++sx) {
+                                float rr, gg, bb;
+                                sample_rgb(sx, rr, gg, bb);
+                                r_acc += rr * 255.0; g_acc += gg * 255.0; b_acc += bb * 255.0;
+                            }
+                            if (sp.w_left > 0.0) {
+                                float rr, gg, bb;
+                                sample_rgb(sp.left_idx, rr, gg, bb);
+                                r_acc += sp.w_left * rr * 255.0; g_acc += sp.w_left * gg * 255.0; b_acc += sp.w_left * bb * 255.0;
+                                w_acc += sp.w_left;
+                            }
+                            if (sp.right_idx >= 0) {
+                                float rr, gg, bb;
+                                sample_rgb(sp.right_idx, rr, gg, bb);
+                                r_acc += sp.w_right * rr * 255.0; g_acc += sp.w_right * gg * 255.0; b_acc += sp.w_right * bb * 255.0;
+                                w_acc += sp.w_right;
+                            }
+                            double* d = out_r + static_cast<size_t>(dx) * 4;
+                            d[0] = r_acc; d[1] = g_acc; d[2] = b_acc; d[3] = w_acc;
                         }
                     }
                 });
@@ -2587,8 +3821,9 @@ void Interpreter::draw_image_xobject(const pdf::PdfObj& img_obj, const pdf::PdfO
 
             // Composite downsampled buffer into surface
             const float* clip_m = (gs_.clip.has_mask && gs_.clip.mask) ? gs_.clip.mask->data() : nullptr;
-            const float* sm_m = (gs_.smask && gs_.smask->width == surf_->width && gs_.smask->height == surf_->height)
-                                ? gs_.smask->alpha.data() : nullptr;
+            const comp::SoftMask* sm_ptr = get_smask();
+            const float* sm_m = (sm_ptr && sm_ptr->width == surf_->width && sm_ptr->height == surf_->height)
+                                ? sm_ptr->alpha.data() : nullptr;
             if (exact_axis) {
                 for (int y = y0; y < y1; ++y) {
                     int dy = y - y0;
@@ -2638,86 +3873,146 @@ void Interpreter::draw_image_xobject(const pdf::PdfObj& img_obj, const pdf::PdfO
         }
     }
 
-    // Standard image decode (stream or inline)
-    pdf::DecodedStream dec;
-    if (is_inline) {
-        auto st = std::make_shared<pdf::PdfStream>();
-        if (img_obj.is_dict()) st->dict = *img_obj.dict;
-        st->has_owned = true;
-        st->owned_data.assign(inline_raw.begin(), inline_raw.end());
-        dec = doc_.decode_stream(*st, true, 64ULL * 1024 * 1024);
-    } else if (img_obj.is_stream()) {
-        dec = doc_.decode_stream(*img_obj.stream, true, 64ULL * 1024 * 1024);
+    // Standard image decode (stream or inline), with cross-page decoded image cache!
+    std::shared_ptr<CachedImageEntry> cached_img;
+    double dev_w = std::hypot(gs_.ctm.a, gs_.ctm.b);
+    double dev_h = std::hypot(gs_.ctm.c, gs_.ctm.d);
+    bool use_dc = (!is_inline && iw >= 64 && ih >= 64 && dev_w * 8.0 <= static_cast<double>(iw) && dev_h * 8.0 <= static_cast<double>(ih));
+    uint64_t img_key = 0;
+    if (!is_inline && img_obj.is_stream() && img_obj.stream->obj_num > 0) {
+        img_key = (static_cast<uint64_t>(img_obj.stream->obj_num) << 1) | (use_dc ? 1ULL : 0ULL);
+        if (auto it = cache_->image_cache.find(img_key); it != cache_->image_cache.end()) {
+            cached_img = it->second;
+        }
     }
-    if (!dec.ok) return;
 
-    std::vector<uint8_t> pixels;
+    std::vector<uint8_t> local_pixels;
     int actual_nc = cs->n_comps;
     int actual_bpc = bpc;
     bool jpeg_cmyk_ycck = false;
 
-    if (dec.terminal_codec == "DCTDecode") {
-        int ct = -1;
-        if (dec.terminal_parms.is_dict()) {
-            pdf::PdfObj cto = doc_.dict_get_resolved(dec.terminal_parms, "ColorTransform");
-            if (cto.is_int()) ct = static_cast<int>(cto.ival);
+    if (cached_img) {
+        iw = cached_img->width;
+        ih = cached_img->height;
+        actual_nc = cached_img->actual_nc;
+        actual_bpc = cached_img->actual_bpc;
+        jpeg_cmyk_ycck = cached_img->jpeg_cmyk_ycck;
+        if (cached_img->is_jpx && !has_explicit_cs) {
+            if (actual_nc == 1) cs = color::make_device_gray();
+            else if (actual_nc == 3) cs = color::make_device_rgb();
+            else if (actual_nc == 4) cs = color::make_device_cmyk();
         }
-        auto jimg = codecs::decode_jpeg(dec.data, ct);
-        if (!jimg.ok) return;
-        iw = jimg.width; ih = jimg.height;
-        actual_nc = jimg.components;
-        actual_bpc = 8;
-        jpeg_cmyk_ycck = jimg.is_ycck;
-        pixels = std::move(jimg.data);
-    } else if (dec.terminal_codec == "CCITTFaxDecode") {
-        codecs::CcittParams cp;
-        cp.columns = static_cast<int>(iw);
-        cp.rows = static_cast<int>(ih);
-        if (dec.terminal_parms.is_dict()) {
-            const auto& dp = dec.terminal_parms;
-            cp.K = static_cast<int>(doc_.dict_get_resolved(dp, "K").as_int(0));
-            cp.end_of_line = doc_.dict_get_resolved(dp, "EndOfLine").as_bool(false);
-            cp.encoded_byte_align = doc_.dict_get_resolved(dp, "EncodedByteAlign").as_bool(false);
-            cp.columns = static_cast<int>(doc_.dict_get_resolved(dp, "Columns").as_int(iw));
-            cp.rows = static_cast<int>(doc_.dict_get_resolved(dp, "Rows").as_int(ih));
-            cp.end_of_block = doc_.dict_get_resolved(dp, "EndOfBlock").as_bool(true);
-            cp.black_is_1 = doc_.dict_get_resolved(dp, "BlackIs1").as_bool(false);
-        }
-        if (!codecs::decode_ccitt(dec.data, cp, pixels)) return;
-        actual_nc = 1;
-        actual_bpc = 1;
-    } else if (dec.terminal_codec == "JBIG2Decode") {
-        std::vector<uint8_t> globals;
-        if (dec.terminal_parms.is_dict()) {
-            pdf::PdfObj go = doc_.dict_get_resolved(dec.terminal_parms, "JBIG2Globals");
-            if (go.is_stream()) {
-                auto gd = doc_.decode_stream(*go.stream, false, 16ULL * 1024 * 1024);
-                if (gd.ok) globals = std::move(gd.data);
-            }
-        }
-        if (!codecs::decode_jbig2(dec.data, globals, static_cast<int>(iw), static_cast<int>(ih), pixels)) return;
-        actual_nc = 1;
-        actual_bpc = 1;
-    } else if (dec.terminal_codec == "JPXDecode") {
-        auto jpx = codecs::decode_jpx(dec.data);
-        if (!jpx.ok) return;
-        iw = jpx.width; ih = jpx.height;
-        actual_nc = jpx.components;
-        actual_bpc = 8;
-        pixels = std::move(jpx.data);
     } else {
-        pixels = std::move(dec.data);
-    }
+        pdf::DecodedStream dec;
+        if (is_inline) {
+            auto st = std::make_shared<pdf::PdfStream>();
+            if (img_obj.is_dict()) st->dict = *img_obj.dict;
+            st->has_owned = true;
+            st->owned_data.assign(inline_raw.begin(), inline_raw.end());
+            dec = doc_.decode_stream(*st, true, 64ULL * 1024 * 1024);
+        } else if (img_obj.is_stream()) {
+            dec = doc_.decode_stream(*img_obj.stream, true, 64ULL * 1024 * 1024);
+        }
+        if (!dec.ok) return;
 
-    // Optional image /SMask (supports Flate, DCT/JPEG, CCITT, JBIG2, JPX at SMask's own resolution!)
+        bool was_jpx = false;
+        if (dec.terminal_codec == "DCTDecode") {
+            int ct = -1;
+            if (dec.terminal_parms.is_dict()) {
+                pdf::PdfObj cto = doc_.dict_get_resolved(dec.terminal_parms, "ColorTransform");
+                if (cto.is_int()) ct = static_cast<int>(cto.ival);
+            }
+            auto jimg = codecs::decode_jpeg(dec.data, ct, use_dc);
+            if (!jimg.ok) return;
+            iw = jimg.width; ih = jimg.height;
+            actual_nc = jimg.components;
+            actual_bpc = 8;
+            jpeg_cmyk_ycck = jimg.is_ycck;
+            local_pixels = std::move(jimg.data);
+        } else if (dec.terminal_codec == "CCITTFaxDecode") {
+            codecs::CcittParams cp;
+            cp.columns = static_cast<int>(iw);
+            cp.rows = static_cast<int>(ih);
+            if (dec.terminal_parms.is_dict()) {
+                const auto& dp = dec.terminal_parms;
+                cp.K = static_cast<int>(doc_.dict_get_resolved(dp, "K").as_int(0));
+                cp.end_of_line = doc_.dict_get_resolved(dp, "EndOfLine").as_bool(false);
+                cp.encoded_byte_align = doc_.dict_get_resolved(dp, "EncodedByteAlign").as_bool(false);
+                cp.columns = static_cast<int>(doc_.dict_get_resolved(dp, "Columns").as_int(iw));
+                cp.rows = static_cast<int>(doc_.dict_get_resolved(dp, "Rows").as_int(ih));
+                cp.end_of_block = doc_.dict_get_resolved(dp, "EndOfBlock").as_bool(true);
+                cp.black_is_1 = doc_.dict_get_resolved(dp, "BlackIs1").as_bool(false);
+            }
+            if (!codecs::decode_ccitt(dec.data, cp, local_pixels)) return;
+            actual_nc = 1;
+            actual_bpc = 1;
+        } else if (dec.terminal_codec == "JBIG2Decode") {
+            std::vector<uint8_t> globals;
+            if (dec.terminal_parms.is_dict()) {
+                pdf::PdfObj go = doc_.dict_get_resolved(dec.terminal_parms, "JBIG2Globals");
+                if (go.is_stream()) {
+                    auto gd = doc_.decode_stream(*go.stream, false, 16ULL * 1024 * 1024);
+                    if (gd.ok) globals = std::move(gd.data);
+                }
+            }
+            if (!codecs::decode_jbig2(dec.data, globals, static_cast<int>(iw), static_cast<int>(ih), local_pixels)) return;
+            actual_nc = 1;
+            actual_bpc = 1;
+        } else if (dec.terminal_codec == "JPXDecode") {
+            auto jpx = codecs::decode_jpx(dec.data);
+            if (!jpx.ok) return;
+            iw = jpx.width; ih = jpx.height;
+            actual_nc = jpx.components;
+            actual_bpc = 8;
+            local_pixels = std::move(jpx.data);
+            was_jpx = true;
+            if (!has_explicit_cs) {
+                if (actual_nc == 1) cs = color::make_device_gray();
+                else if (actual_nc == 3) cs = color::make_device_rgb();
+                else if (actual_nc == 4) cs = color::make_device_cmyk();
+            }
+        } else {
+            if (!valid_raw_bpc) return;
+            local_pixels = std::move(dec.data);
+        }
+        if (actual_bpc != 1 && actual_bpc != 2 && actual_bpc != 4 && actual_bpc != 8 && actual_bpc != 16) return;
+
+        if (img_key != 0 && local_pixels.size() <= 16ULL * 1024 * 1024 && cache_->image_cache.size() < 256) {
+            cache_->enforce_memory_epoch();
+            cached_img = std::make_shared<CachedImageEntry>();
+            cached_img->width = static_cast<int>(iw);
+            cached_img->height = static_cast<int>(ih);
+            cached_img->actual_nc = actual_nc;
+            cached_img->actual_bpc = actual_bpc;
+            cached_img->jpeg_cmyk_ycck = jpeg_cmyk_ycck;
+            cached_img->is_jpx = was_jpx;
+            cached_img->pixels = std::move(local_pixels);
+            cache_->heavy_cache_bytes += cached_img->pixels.size();
+            cache_->image_cache[img_key] = cached_img;
+        }
+    }
+    const std::vector<uint8_t>& pixels = cached_img ? cached_img->pixels : local_pixels;
+
+    // Optional image /SMask (supports Flate, DCT/JPEG, CCITT, JBIG2, JPX at SMask's own resolution, /Decode, /Matte!)
     std::vector<uint8_t> smask_px;
     int sm_w = 0, sm_h = 0, sm_bpc = 8;
+    double sm_dec0 = 0.0, sm_dec1 = 1.0;
+    std::vector<double> sm_matte;
     if (!is_inline && !is_mask) {
         pdf::PdfObj smo = doc_.dict_get_resolved(img_obj, "SMask");
         if (smo.is_stream()) {
             sm_w = static_cast<int>(doc_.dict_get_resolved(smo, "Width").as_int(0));
             sm_h = static_cast<int>(doc_.dict_get_resolved(smo, "Height").as_int(0));
             sm_bpc = static_cast<int>(doc_.dict_get_resolved(smo, "BitsPerComponent").as_int(8));
+            pdf::PdfObj sm_dec = doc_.dict_get_resolved(smo, "Decode");
+            if (sm_dec.is_array() && sm_dec.arr->size() >= 2) {
+                sm_dec0 = doc_.resolve((*sm_dec.arr)[0]).as_num(0.0);
+                sm_dec1 = doc_.resolve((*sm_dec.arr)[1]).as_num(1.0);
+            }
+            pdf::PdfObj sm_mo = doc_.dict_get_resolved(smo, "Matte");
+            if (sm_mo.is_array()) {
+                for (const auto& el : *sm_mo.arr) sm_matte.push_back(doc_.resolve(el).as_num(0.0));
+            }
             if (sm_w > 0 && sm_h > 0 && sm_w <= 65536 && sm_h <= 65536) {
                 auto smd = doc_.decode_stream(*smo.stream, true, 32ULL * 1024 * 1024);
                 if (smd.ok) {
@@ -2743,7 +4038,14 @@ void Interpreter::draw_image_xobject(const pdf::PdfObj& img_obj, const pdf::PdfO
                         if (codecs::decode_jbig2(smd.data, {}, sm_w, sm_h, smask_px)) sm_bpc = 1;
                     } else if (smd.terminal_codec == "JPXDecode") {
                         auto jpx = codecs::decode_jpx(smd.data);
-                        if (jpx.ok) { sm_w = jpx.width; sm_h = jpx.height; sm_bpc = 8; smask_px = std::move(jpx.data); }
+                        if (jpx.ok && jpx.components >= 1) {
+                            sm_w = jpx.width; sm_h = jpx.height; sm_bpc = 8;
+                            if (jpx.components == 1) smask_px = std::move(jpx.data);
+                            else {
+                                smask_px.resize(static_cast<size_t>(sm_w) * sm_h);
+                                for (size_t k = 0; k < smask_px.size(); ++k) smask_px[k] = jpx.data[k * jpx.components];
+                            }
+                        }
                     } else {
                         smask_px = std::move(smd.data);
                     }
@@ -2753,11 +4055,12 @@ void Interpreter::draw_image_xobject(const pdf::PdfObj& img_obj, const pdf::PdfO
     }
 
     // Optional /Mask (Color Key Mask array OR Explicit 1-bit Mask Image Stream!)
+    // ISO 32000 §11.6.5.3: if an image has /SMask, /Mask is ignored (SMask takes precedence)!
     std::vector<int> color_key_mask;
     std::vector<uint8_t> emask_px;
     int em_w = 0, em_h = 0;
     double em_dec0 = 0.0, em_dec1 = 1.0;
-    if (!is_inline && !is_mask) {
+    if (!is_inline && !is_mask && smask_px.empty()) {
         pdf::PdfObj mo = doc_.dict_get_resolved(img_obj, "Mask");
         if (mo.is_array() && mo.arr->size() >= static_cast<size_t>(2 * actual_nc)) {
             for (const auto& el : *mo.arr) color_key_mask.push_back(static_cast<int>(doc_.resolve(el).as_int(0)));
@@ -2823,12 +4126,14 @@ void Interpreter::draw_image_xobject(const pdf::PdfObj& img_obj, const pdf::PdfO
     const double max_raw = static_cast<double>((1ULL << actual_bpc) - 1ULL);
     const RGBA mask_color = gs_.current_fill_rgba();
     const float* clip_m = (gs_.clip.has_mask && gs_.clip.mask) ? gs_.clip.mask->data() : nullptr;
-    const float* sm_m = (gs_.smask && gs_.smask->width == surf_->width && gs_.smask->height == surf_->height)
-                        ? gs_.smask->alpha.data() : nullptr;
+    const comp::SoftMask* sm_ptr = get_smask();
+    const float* sm_m = (sm_ptr && sm_ptr->width == surf_->width && sm_ptr->height == surf_->height)
+                        ? sm_ptr->alpha.data() : nullptr;
     size_t sm_rbytes = sm_w > 0 ? static_cast<size_t>((static_cast<uint64_t>(sm_w) * sm_bpc + 7) / 8) : 0;
     size_t em_rbytes = em_w > 0 ? static_cast<size_t>((static_cast<uint64_t>(em_w) + 7) / 8) : 0;
 
-    for (int y = y0; y < y1; ++y) {
+    auto draw_img_row = [&](size_t ridx) {
+        int y = y0 + static_cast<int>(ridx);
         size_t row_off = static_cast<size_t>(y) * surf_->width;
         for (int x = x0; x < x1; ++x) {
             Vec2 uv = inv_ctm.apply(static_cast<double>(x) + 0.5, static_cast<double>(y) + 0.5);
@@ -2873,19 +4178,56 @@ void Interpreter::draw_image_xobject(const pdf::PdfObj& img_obj, const pdf::PdfO
                 }
 
                 float a = gs_.fill_alpha;
-                if (!smask_px.empty() && sm_w > 0 && sm_h > 0) {
+                float sm_a = 1.0f;
+                bool has_sm = (!smask_px.empty() && sm_w > 0 && sm_h > 0);
+                if (has_sm) {
                     int msx = std::clamp(static_cast<int>(std::floor(uv.x * static_cast<double>(sm_w))), 0, sm_w - 1);
                     int msy = std::clamp(static_cast<int>(std::floor((1.0 - uv.y) * static_cast<double>(sm_h))), 0, sm_h - 1);
                     uint32_t ms = read_sample(smask_px, sm_rbytes, msx, msy, 1, 0, sm_bpc);
-                    a *= static_cast<float>(ms) / static_cast<float>((1ULL << sm_bpc) - 1ULL);
+                    double raw_norm = static_cast<double>(ms) / static_cast<double>((1ULL << sm_bpc) - 1ULL);
+                    sm_a = clamp01(static_cast<float>(sm_dec0 + raw_norm * (sm_dec1 - sm_dec0)));
+                    a *= sm_a;
                 }
-                if (a <= 0.0f) continue;
+                if (a <= 0.0f && !surf_->knockout) continue;
+
+                // ISO 32000 §11.6.5.3: un-premultiply /Matte in parent image color space BEFORE converting to RGB!
+                if (has_sm && sm_a > 1e-6f && static_cast<int>(sm_matte.size()) >= actual_nc) {
+                    double inv_sm = 1.0 / static_cast<double>(sm_a);
+                    for (int c = 0; c < actual_nc && c < 16; ++c) {
+                        comps[c] = sm_matte[c] + (comps[c] - sm_matte[c]) * inv_sm;
+                    }
+                }
 
                 float r, g, b;
                 cs->to_rgb(comps, r, g, b);
-                surf_->pixels[idx] = comp::blend_pixel(surf_->pixels[idx], {r, g, b, a}, cov, gs_.blend_mode);
+                if (surf_->knockout && !surf_->init_backdrop.empty()) {
+                    PremulRGBA bg = surf_->init_backdrop[idx];
+                    PremulRGBA bl = (a > 0.0f) ? comp::blend_pixel(bg, {r, g, b, a}, 1.0f, gs_.blend_mode) : bg;
+                    float inv = 1.0f - cov;
+                    surf_->pixels[idx] = {bl.r * cov + surf_->pixels[idx].r * inv,
+                                          bl.g * cov + surf_->pixels[idx].g * inv,
+                                          bl.b * cov + surf_->pixels[idx].b * inv,
+                                          bl.a * cov + surf_->pixels[idx].a * inv};
+                    if (!surf_->shape.empty()) surf_->shape[idx] = cov + surf_->shape[idx] * inv;
+                    if (!surf_->galpha.empty()) {
+                        float sa = clamp01(a * cov);
+                        surf_->galpha[idx] = sa + surf_->galpha[idx] * inv;
+                    }
+                } else {
+                    surf_->pixels[idx] = comp::blend_pixel(surf_->pixels[idx], {r, g, b, a}, cov, gs_.blend_mode);
+                    if (!surf_->shape.empty()) surf_->shape[idx] = cov + surf_->shape[idx] * (1.0f - cov);
+                    if (!surf_->galpha.empty()) {
+                        float sa = clamp01(a * cov);
+                        surf_->galpha[idx] = sa + surf_->galpha[idx] * (1.0f - sa);
+                    }
+                }
             }
         }
+    };
+    if (static_cast<int64_t>(x1 - x0) * (y1 - y0) >= 16384 && (y1 - y0) >= 16) {
+        ThreadPool::global().parallel_for(static_cast<size_t>(y1 - y0), draw_img_row);
+    } else {
+        for (int r = 0; r < y1 - y0; ++r) draw_img_row(static_cast<size_t>(r));
     }
 }
 
@@ -2911,7 +4253,7 @@ void Interpreter::draw_text_string(std::string_view s, const pdf::PdfObj& resour
             double tot = 0.0;
             for (const auto& dc : chars) {
                 double w = f.get_width(dc.code, dc.cid);
-                tot += ((w / 1000.0) * fs + gs_.char_space + (dc.code == 32 ? gs_.word_space : 0.0)) * th;
+                tot += ((w / 1000.0) * fs + gs_.char_space + ((dc.code == 32 && dc.byte_len == 1) ? gs_.word_space : 0.0)) * th;
             }
             tm_ = Mat::translate(tot, 0.0).concat(tm_);
             return;
@@ -2930,10 +4272,12 @@ void Interpreter::draw_text_string(std::string_view s, const pdf::PdfObj& resour
             // Vertical glyph origin shift (-vx, -vy) in 1/1000 em
             Mat vshift = Mat::translate(-vm.vx / 1000.0, -vm.vy / 1000.0);
             glyph_to_dev = vshift.concat(glyph_to_dev);
-            adv_y = (vm.w1y / 1000.0) * fs + gs_.char_space + (dc.code == 32 ? gs_.word_space : 0.0);
+            adv_y = (vm.w1y / 1000.0) * fs + gs_.char_space + ((dc.code == 32 && dc.byte_len == 1) ? gs_.word_space : 0.0);
         } else {
             double w = f.get_width(dc.code, dc.cid);
-            adv_x = ((w / 1000.0) * fs + gs_.char_space + (dc.code == 32 ? gs_.word_space : 0.0)) * th;
+            // ISO 32000-1 §9.6.5: Type 3 /Widths are in glyph space (transformed by /FontMatrix), NOT 1/1000 em!
+            double w_text = (f.kind == font::Font::Kind::Type3) ? (w * f.font_matrix.a) : (w / 1000.0);
+            adv_x = (w_text * fs + gs_.char_space + ((dc.code == 32 && dc.byte_len == 1) ? gs_.word_space : 0.0)) * th;
         }
 
         if (oc_hidden_depth_ == 0 && gs_.text_render_mode != 3) {
@@ -2945,8 +4289,22 @@ void Interpreter::draw_text_string(std::string_view s, const pdf::PdfObj& resour
                         int t3_id = proc.stream->obj_num;
                         if (t3_id > 0 && !active_type3_.insert(t3_id).second) continue;
                         struct T3Guard { std::unordered_set<int>& s; int id; ~T3Guard() { if (id > 0) s.erase(id); } } t3g{active_type3_, t3_id};
-                        auto dec = doc_.decode_stream(*proc.stream, false, 4ULL * 1024 * 1024);
-                        if (dec.ok) {
+                        std::shared_ptr<std::vector<uint8_t>> pdata;
+                        if (t3_id > 0) {
+                            if (auto it = cache_->form_stream_cache.find(t3_id); it != cache_->form_stream_cache.end()) {
+                                pdata = it->second;
+                            }
+                        }
+                        if (!pdata) {
+                            auto dec = doc_.decode_stream(*proc.stream, false, 4ULL * 1024 * 1024);
+                            if (dec.ok) {
+                                pdata = std::make_shared<std::vector<uint8_t>>(std::move(dec.data));
+                                if (t3_id > 0 && cache_->form_stream_cache.size() < 4096) {
+                                    cache_->form_stream_cache[t3_id] = pdata;
+                                }
+                            }
+                        }
+                        if (pdata) {
                             GState saved = gs_;
                             bool prev_t3 = in_type3_;
                             bool prev_col = type3_colored_;
@@ -2955,7 +4313,7 @@ void Interpreter::draw_text_string(std::string_view s, const pdf::PdfObj& resour
                             type3_colored_ = true;
                             type3_color_ = gs_.current_fill_rgba();
                             gs_.ctm = f.font_matrix.concat(glyph_to_dev);
-                            run_stream(dec.data, f.resources.is_dict() ? f.resources : resources, depth + 1);
+                            run_stream(*pdata, f.resources.is_dict() ? f.resources : resources, depth + 1);
                             in_type3_ = prev_t3;
                             type3_colored_ = prev_col;
                             type3_color_ = prev_c;
@@ -2964,7 +4322,22 @@ void Interpreter::draw_text_string(std::string_view s, const pdf::PdfObj& resour
                     }
                 }
             } else {
-                auto go = f.get_glyph(dc.code, dc.cid);
+                uint64_t gkey = (reinterpret_cast<uintptr_t>(gs_.font.get()) * 0x9e3779b97f4a7c15ULL) ^
+                                (static_cast<uint64_t>(dc.code) << 32) ^ static_cast<uint64_t>(dc.cid);
+                const font::GlyphOutline* go_ptr = nullptr;
+                font::GlyphOutline local_go;
+                if (auto it = cache_->glyph_cache.find(gkey); it != cache_->glyph_cache.end()) {
+                    go_ptr = &it->second;
+                } else {
+                    local_go = f.get_glyph(dc.code, dc.cid);
+                    if (cache_->glyph_cache.size() < 16384) {
+                        auto [ins, _] = cache_->glyph_cache.emplace(gkey, std::move(local_go));
+                        go_ptr = &ins->second;
+                    } else {
+                        go_ptr = &local_go;
+                    }
+                }
+                const auto& go = *go_ptr;
                 if (!go.path.empty()) {
                     Mat gscale = Mat::scale(0.001, 0.001).concat(glyph_to_dev);
                     int mode = gs_.text_render_mode;
@@ -3027,12 +4400,13 @@ void Interpreter::exec_op(std::string_view op, std::vector<pdf::PdfObj>& ops,
     }
     // Graphics state
     if (op == "q") {
-        if (gstack_.size() < 256) {
+        if (gstack_.size() < 4096) {
             gstack_.push_back(gs_);
             if (!clip_chain_.empty()) ++deferred_q_depth_;
             if (mdash_.active) ++mdash_.q_depth;
         }
     } else if (op == "Q") {
+        if (!pending_fills_.empty()) flush_pending_fills();
         if (mdash_.active) {
             if (mdash_.q_depth > 0) --mdash_.q_depth;
             else flush_micro_dash();
@@ -3045,6 +4419,7 @@ void Interpreter::exec_op(std::string_view op, std::vector<pdf::PdfObj>& ops,
         if (!gstack_.empty()) {
             gs_ = std::move(gstack_.back());
             gstack_.pop_back();
+            last_tf_name_.clear();
         }
     } else if (op == "cm" && ops.size() >= 6) {
         Mat m{op_num(ops,0,1), op_num(ops,1,0), op_num(ops,2,0), op_num(ops,3,1), op_num(ops,4,0), op_num(ops,5,0)};
@@ -3157,18 +4532,18 @@ void Interpreter::exec_op(std::string_view op, std::vector<pdf::PdfObj>& ops,
     } else if (op == "sc" || op == "scn") {
         if (!ops.empty() && ops.back().is_name() && gs_.fill_cs->kind == color::ColorSpace::Kind::Pattern) {
             gs_.fill_pat = {ops.back().sval, resources, true};
-            for (size_t i = 0; i + 1 < ops.size() && i < 16; ++i) gs_.fill_comps[i] = op_num(ops, i);
+            for (size_t i = 0; i + 1 < ops.size() && i < 32; ++i) gs_.fill_comps[i] = op_num(ops, i);
         } else {
             gs_.fill_pat.active = false;
-            for (size_t i = 0; i < ops.size() && i < 16; ++i) gs_.fill_comps[i] = op_num(ops, i);
+            for (size_t i = 0; i < ops.size() && i < 32; ++i) gs_.fill_comps[i] = op_num(ops, i);
         }
     } else if (op == "SC" || op == "SCN") {
         if (!ops.empty() && ops.back().is_name() && gs_.stroke_cs->kind == color::ColorSpace::Kind::Pattern) {
             gs_.stroke_pat = {ops.back().sval, resources, true};
-            for (size_t i = 0; i + 1 < ops.size() && i < 16; ++i) gs_.stroke_comps[i] = op_num(ops, i);
+            for (size_t i = 0; i + 1 < ops.size() && i < 32; ++i) gs_.stroke_comps[i] = op_num(ops, i);
         } else {
             gs_.stroke_pat.active = false;
-            for (size_t i = 0; i < ops.size() && i < 16; ++i) gs_.stroke_comps[i] = op_num(ops, i);
+            for (size_t i = 0; i < ops.size() && i < 32; ++i) gs_.stroke_comps[i] = op_num(ops, i);
         }
     }
     // Shading operator
@@ -3185,8 +4560,10 @@ void Interpreter::exec_op(std::string_view op, std::vector<pdf::PdfObj>& ops,
                         if (id > 0 && sh) cache_->shading_cache[id] = sh;
                     }
                     if (sh) {
+                        if (!pending_fills_.empty()) flush_pending_fills();
+                        if (mdash_.active) flush_micro_dash();
                         shading::render_shading(*sh, gs_.ctm, gs_.fill_alpha, gs_.blend_mode,
-                                                *surf_, gs_.clip, gs_.smask.get(), nullptr);
+                                                *surf_, gs_.clip, get_smask(), nullptr);
                     }
                 }
             }
@@ -3195,6 +4572,7 @@ void Interpreter::exec_op(std::string_view op, std::vector<pdf::PdfObj>& ops,
     // XObject (Image or Form)
     else if (op == "Do" && !ops.empty() && ops[0].is_name()) {
         if (oc_hidden_depth_ == 0 && !gs_.clip.empty) {
+            if (!pending_fills_.empty()) flush_pending_fills();
             pdf::PdfObj xod = doc_.dict_get_resolved(resources, "XObject");
             if (xod.is_dict()) {
                 pdf::PdfObj xo = doc_.dict_get_resolved(xod, ops[0].sval);
@@ -3227,37 +4605,51 @@ void Interpreter::exec_op(std::string_view op, std::vector<pdf::PdfObj>& ops,
         }
         // Scan for EI preceded by whitespace and followed by whitespace/EOF
         size_t img_end = img_start;
+        bool found_ei = false;
         for (size_t i = img_start; i + 2 <= size; ++i) {
             if (data[i] == 'E' && data[i + 1] == 'I' &&
                 (i == img_start || data[i - 1] <= ' ') &&
                 (i + 2 == size || data[i + 2] <= ' ')) {
                 img_end = (i > img_start && data[i - 1] <= ' ') ? i - 1 : i;
                 pos = i + 2;
+                found_ei = true;
                 break;
             }
         }
+        if (!found_ei) {
+            // Defeats bi_repetido (1M unclosed `BI ID` without `EI` -> O(N) instead of O(N^2)!)
+            pos = size;
+            return;
+        }
         if (img_end > img_start) {
+            if (!pending_fills_.empty()) flush_pending_fills();
             pdf::PdfObj io = pdf::PdfObj::make_dict(std::move(idict));
             draw_image_xobject(io, resources, true, std::span<const uint8_t>(data + img_start, img_end - img_start));
         }
     }
     // Text object operators
     else if (op == "BT") {
+        if (!pending_fills_.empty()) flush_pending_fills();
         tm_ = Mat::identity();
         tlm_ = Mat::identity();
         text_clip_path_.clear();
         has_text_clip_ = false;
     } else if (op == "ET") {
         if (has_text_clip_) {
-            raster::CoverageMask cov;
-            raster::rasterize_fill(text_clip_path_, Mat::identity(), raster::FillRule::NonZero,
-                                   surf_->width, surf_->height, gs_.clip.bbox, cov);
-            comp::clip_intersect(gs_.clip, cov, surf_->width, surf_->height);
+            uint64_t tsig = hash_clip_path(text_clip_path_, Mat::identity(), raster::FillRule::NonZero);
+            if (tsig == 0 || tsig != gs_.last_clip_sig) {
+                raster::CoverageMask cov;
+                raster::rasterize_fill(text_clip_path_, Mat::identity(), raster::FillRule::NonZero,
+                                       surf_->width, surf_->height, gs_.clip.bbox, cov);
+                comp::clip_intersect(gs_.clip, cov, surf_->width, surf_->height);
+                gs_.last_clip_sig = tsig;
+            }
             text_clip_path_.clear();
             has_text_clip_ = false;
         }
     } else if (op == "Tf" && ops.size() >= 2 && ops[0].is_name()) {
         gs_.font_size = op_num(ops, 1, 12.0);
+        last_tf_name_ = ops[0].sval;
         pdf::PdfObj fd = doc_.dict_get_resolved(resources, "Font");
         if (fd.is_dict()) {
             if (const pdf::PdfObj* fref = fd.dict_get(ops[0].sval)) {
@@ -3522,40 +4914,42 @@ void Interpreter::run_stream(std::span<const uint8_t> data, const pdf::PdfObj& r
                                     path_.verbs.size() == 2 && path_.verbs[0] == raster::Path::Verb::MoveTo &&
                                     path_.verbs[1] == raster::Path::Verb::LineTo &&
                                     clip_chain_.empty() && !mdash_.active);
-                    if (was_seg && prepare_fast_dot() &&
-                        draw_fast_micro_seg(path_.pts[0].x, path_.pts[0].y, path_.pts[1].x, path_.pts[1].y)) {
-                        path_.clear();
-                        path_ubox_ = Rect::empty();
-                        has_cur_pt_ = false;
-                        n_fnums = 0;
-                        uint64_t burst = 0;
-                        while (pos < size) {
-                            size_t save = pos;
-                            while (pos < size && ptr[pos] <= ' ') ++pos;
-                            if (pos >= size) break;
-                            double x1, y1, x2, y2;
-                            if (!fast_parse_number(ptr, size, pos, x1)) { pos = save; break; }
-                            while (pos < size && ptr[pos] <= ' ') ++pos;
-                            if (!fast_parse_number(ptr, size, pos, y1)) { pos = save; break; }
-                            while (pos < size && ptr[pos] <= ' ') ++pos;
-                            if (pos >= size || ptr[pos] != 'm' || (pos + 1 < size && !is_pdf_delim_fast(ptr[pos + 1]))) { pos = save; break; }
-                            ++pos;
-                            while (pos < size && ptr[pos] <= ' ') ++pos;
-                            if (!fast_parse_number(ptr, size, pos, x2)) { pos = save; break; }
-                            while (pos < size && ptr[pos] <= ' ') ++pos;
-                            if (!fast_parse_number(ptr, size, pos, y2)) { pos = save; break; }
-                            while (pos < size && ptr[pos] <= ' ') ++pos;
-                            if (pos >= size || ptr[pos] != 'l' || (pos + 1 < size && !is_pdf_delim_fast(ptr[pos + 1]))) { pos = save; break; }
-                            ++pos;
-                            while (pos < size && ptr[pos] <= ' ') ++pos;
-                            if (pos >= size || ptr[pos] != 'S' || (pos + 1 < size && !is_pdf_delim_fast(ptr[pos + 1]))) { pos = save; break; }
-                            ++pos;
-                            if (!draw_fast_micro_seg(x1, y1, x2, y2)) { pos = save; break; }
-                            if ((++burst & 4095ULL) == 0ULL) {
-                                if (!budget_.charge_ops(4096 * 3)) break;
+                    if (was_seg && prepare_fast_dot()) {
+                        if (!pending_fills_.empty()) flush_pending_fills();
+                        if (draw_fast_micro_seg(path_.pts[0].x, path_.pts[0].y, path_.pts[1].x, path_.pts[1].y)) {
+                            path_.clear();
+                            path_ubox_ = Rect::empty();
+                            has_cur_pt_ = false;
+                            n_fnums = 0;
+                            uint64_t burst = 0;
+                            while (pos < size) {
+                                size_t save = pos;
+                                while (pos < size && ptr[pos] <= ' ') ++pos;
+                                if (pos >= size) break;
+                                double x1, y1, x2, y2;
+                                if (!fast_parse_number(ptr, size, pos, x1)) { pos = save; break; }
+                                while (pos < size && ptr[pos] <= ' ') ++pos;
+                                if (!fast_parse_number(ptr, size, pos, y1)) { pos = save; break; }
+                                while (pos < size && ptr[pos] <= ' ') ++pos;
+                                if (pos >= size || ptr[pos] != 'm' || (pos + 1 < size && !is_pdf_delim_fast(ptr[pos + 1]))) { pos = save; break; }
+                                ++pos;
+                                while (pos < size && ptr[pos] <= ' ') ++pos;
+                                if (!fast_parse_number(ptr, size, pos, x2)) { pos = save; break; }
+                                while (pos < size && ptr[pos] <= ' ') ++pos;
+                                if (!fast_parse_number(ptr, size, pos, y2)) { pos = save; break; }
+                                while (pos < size && ptr[pos] <= ' ') ++pos;
+                                if (pos >= size || ptr[pos] != 'l' || (pos + 1 < size && !is_pdf_delim_fast(ptr[pos + 1]))) { pos = save; break; }
+                                ++pos;
+                                while (pos < size && ptr[pos] <= ' ') ++pos;
+                                if (pos >= size || ptr[pos] != 'S' || (pos + 1 < size && !is_pdf_delim_fast(ptr[pos + 1]))) { pos = save; break; }
+                                ++pos;
+                                if (!draw_fast_micro_seg(x1, y1, x2, y2)) { pos = save; break; }
+                                if ((++burst & 4095ULL) == 0ULL) {
+                                    if (!budget_.charge_ops(4096 * 3)) break;
+                                }
                             }
+                            continue;
                         }
-                        continue;
                     }
                     paint_path(false, raster::FillRule::NonZero, true, resources, depth);
                     n_fnums = 0; continue;
@@ -3565,7 +4959,7 @@ void Interpreter::run_stream(std::span<const uint8_t> data, const pdf::PdfObj& r
                 if (o0 == 'n') { paint_path(false, raster::FillRule::NonZero, false, resources, depth); n_fnums = 0; continue; }
                 if (o0 == 'W') { pending_clip_ = true; pending_clip_rule_ = raster::FillRule::NonZero; n_fnums = 0; continue; }
                 if (o0 == 'q') {
-                    if (gstack_.size() < 256) {
+                    if (gstack_.size() < 4096) {
                         gstack_.push_back(gs_);
                         if (!clip_chain_.empty()) ++deferred_q_depth_;
                         if (mdash_.active) ++mdash_.q_depth;
@@ -3573,6 +4967,7 @@ void Interpreter::run_stream(std::span<const uint8_t> data, const pdf::PdfObj& r
                     n_fnums = 0; continue;
                 }
                 if (o0 == 'Q') {
+                    if (!pending_fills_.empty()) flush_pending_fills();
                     if (mdash_.active) {
                         if (mdash_.q_depth > 0) --mdash_.q_depth;
                         else flush_micro_dash();
@@ -3582,7 +4977,7 @@ void Interpreter::run_stream(std::span<const uint8_t> data, const pdf::PdfObj& r
                     } else if (!clip_chain_.empty()) {
                         flush_clip_chain();
                     }
-                    if (!gstack_.empty()) { gs_ = std::move(gstack_.back()); gstack_.pop_back(); }
+                    if (!gstack_.empty()) { gs_ = std::move(gstack_.back()); gstack_.pop_back(); last_tf_name_.clear(); }
                     n_fnums = 0; continue;
                 }
                 if (o0 == 'w' && n_fnums >= 1) {
@@ -3638,17 +5033,116 @@ void Interpreter::run_stream(std::span<const uint8_t> data, const pdf::PdfObj& r
                     n_fnums = 0; continue;
                 }
                 if (op == "BT") {
+                    if (!pending_fills_.empty()) flush_pending_fills();
                     if (!clip_chain_.empty()) flush_clip_chain();
                     tm_ = Mat::identity(); tlm_ = Mat::identity();
                     text_clip_path_.clear(); has_text_clip_ = false;
-                    n_fnums = 0; continue;
+                    n_fnums = 0;
+                    // Fast inline skip for microscopic text blocks (e.g. abismo 1.4M sub-0.55px map labels!)
+                    const double hsc_eff = std::max(1.0, std::abs(gs_.horiz_scale) / 100.0);
+                    if (gs_.text_render_mode < 4 && !last_tf_name_.empty() &&
+                        std::abs(gs_.font_size) * hsc_eff * gs_.ctm.max_scale() < 0.55 &&
+                        (gs_.font == nullptr || (!gs_.font->vertical && gs_.font->kind != font::Font::Kind::Type3))) {
+                        const uint8_t* bd = ptr;
+                        const double ctm_sc = gs_.ctm.max_scale() * hsc_eff;
+                        while (true) {
+                            size_t scan = pos;
+                            double cur_fs = gs_.font_size;
+                            double cur_tscale = 1.0;
+                            bool can_skip = true;
+                            bool found_et = false;
+                            double num_hist[6]{};
+                            int nh = 0;
+                            std::string_view seen_fn;
+                            while (scan < size && scan < pos + 4096 && can_skip) {
+                                while (scan < size) {
+                                    if (bd[scan] <= ' ') { ++scan; continue; }
+                                    if (bd[scan] == '%') {
+                                        while (scan < size && bd[scan] != '\n' && bd[scan] != '\r') ++scan;
+                                        continue;
+                                    }
+                                    break;
+                                }
+                                if (scan >= size) break;
+                                uint8_t ch = bd[scan];
+                                if (ch == '(') {
+                                    ++scan;
+                                    int pdep = 1;
+                                    while (scan < size && pdep > 0) {
+                                        if (bd[scan] == '\\') scan += (scan + 1 < size) ? 2 : 1;
+                                        else { if (bd[scan] == '(') ++pdep; else if (bd[scan] == ')') --pdep; ++scan; }
+                                    }
+                                    continue;
+                                }
+                                if (ch == '<') {
+                                    if (scan + 1 < size && bd[scan + 1] == '<') { can_skip = false; break; }
+                                    ++scan;
+                                    while (scan < size && bd[scan] != '>') ++scan;
+                                    if (scan < size) ++scan;
+                                    continue;
+                                }
+                                if (ch == '[' || ch == ']') { ++scan; continue; }
+                                if (ch == '/') {
+                                    ++scan;
+                                    size_t ns = scan;
+                                    while (scan < size && !is_pdf_delim_fast(bd[scan])) ++scan;
+                                    seen_fn = std::string_view(reinterpret_cast<const char*>(bd + ns), scan - ns);
+                                    continue;
+                                }
+                                double nv;
+                                size_t nsave = scan;
+                                if (fast_parse_number(bd, size, scan, nv)) {
+                                    if (nh < 6) num_hist[nh++] = nv;
+                                    continue;
+                                }
+                                scan = nsave;
+                                size_t tok_s = scan;
+                                while (scan < size && !is_pdf_delim_fast(bd[scan])) ++scan;
+                                if (scan == tok_s) { can_skip = false; break; }
+                                std::string_view tk(reinterpret_cast<const char*>(bd + tok_s), scan - tok_s);
+                                if (tk == "ET") { found_et = true; break; }
+                                if (tk == "Tf" && nh >= 1) {
+                                    if (!seen_fn.empty() && seen_fn != last_tf_name_) { can_skip = false; break; }
+                                    cur_fs = num_hist[nh - 1];
+                                    if (std::abs(cur_fs) * cur_tscale * ctm_sc >= 0.55) { can_skip = false; break; }
+                                } else if (tk == "Tm" && nh >= 4) {
+                                    cur_tscale = std::max(std::hypot(num_hist[0], num_hist[1]), std::hypot(num_hist[2], num_hist[3]));
+                                    if (std::abs(cur_fs) * cur_tscale * ctm_sc >= 0.55) { can_skip = false; break; }
+                                } else if (tk == "Td" || tk == "T*" || tk == "Tj" || tk == "TJ" || tk == "'") {
+                                    // Pure positioning/show ops with no persistent GState side-effects outside BT..ET
+                                } else {
+                                    can_skip = false; break;
+                                }
+                                nh = 0;
+                            }
+                            if (found_et && can_skip && std::abs(cur_fs) * cur_tscale * ctm_sc < 0.55) {
+                                gs_.font_size = cur_fs;
+                                pos = scan;
+                                // Burst-skip back-to-back BT..ET blocks!
+                                size_t p2 = pos;
+                                while (p2 < size && bd[p2] <= ' ') ++p2;
+                                if (p2 + 2 <= size && bd[p2] == 'B' && bd[p2 + 1] == 'T' &&
+                                    (p2 + 2 == size || is_pdf_delim_fast(bd[p2 + 2]))) {
+                                    pos = p2 + 2;
+                                    continue;
+                                }
+                                break;
+                            }
+                            break;
+                        }
+                    }
+                    continue;
                 }
                 if (op == "ET") {
                     if (has_text_clip_) {
-                        raster::CoverageMask cov;
-                        raster::rasterize_fill(text_clip_path_, Mat::identity(), raster::FillRule::NonZero,
-                                               surf_->width, surf_->height, gs_.clip.bbox, cov);
-                        comp::clip_intersect(gs_.clip, cov, surf_->width, surf_->height);
+                        uint64_t tsig = hash_clip_path(text_clip_path_, Mat::identity(), raster::FillRule::NonZero);
+                        if (tsig == 0 || tsig != gs_.last_clip_sig) {
+                            raster::CoverageMask cov;
+                            raster::rasterize_fill(text_clip_path_, Mat::identity(), raster::FillRule::NonZero,
+                                                   surf_->width, surf_->height, gs_.clip.bbox, cov);
+                            comp::clip_intersect(gs_.clip, cov, surf_->width, surf_->height);
+                            gs_.last_clip_sig = tsig;
+                        }
                         text_clip_path_.clear(); has_text_clip_ = false;
                     }
                     n_fnums = 0; continue;
@@ -3691,17 +5185,18 @@ void Interpreter::run_stream(std::span<const uint8_t> data, const pdf::PdfObj& r
         ops.clear();
     }
     if (depth > 0) {
+        if (!pending_fills_.empty()) flush_pending_fills();
         if (!clip_chain_.empty()) flush_clip_chain();
         if (mdash_.active) flush_micro_dash();
     }
 }
 
-// Streaming Flate content-stream executor with double-buffered producer thread + tight zero-length dot burst scanner!
-// Processes arbitrarily large content streams (helipuerto 933 MB, abismo 536 MB) with < 2 MB RAM and overlapped inflate!
+// Streaming Flate content-stream executor with double-buffered producer thread + parallel burst scanners!
+// Processes arbitrarily large content streams (helipuerto 933 MB, abismo 536 MB) with low RAM and overlapped parallel inflate!
 void Interpreter::run_stream_inflate(std::span<const uint8_t> compressed, const pdf::PdfObj& resources, int depth) {
     if (depth > 128 || compressed.empty()) return;
 
-    constexpr size_t CHUNK_SZ = 512 * 1024;
+    constexpr size_t CHUNK_SZ = 1024 * 1024;
     constexpr size_t LOW_WATER = 64 * 1024;
     constexpr size_t BUF_CAP = CHUNK_SZ + LOW_WATER;
 
@@ -3720,27 +5215,65 @@ void Interpreter::run_stream_inflate(std::span<const uint8_t> compressed, const 
     bool stop_prod = false;
 
     std::thread prod([&]() {
-        filters::InflateStream inf;
-        inf.reset(compressed);
         int slot = 0;
-        while (true) {
-            {
-                std::unique_lock<std::mutex> lk(qmtx);
-                qcv.wait(lk, [&]() { return !chunks[slot].ready || stop_prod; });
-                if (stop_prod) return;
+        size_t sfill = 0;
+        try {
+            auto push_bytes = [&](std::span<const uint8_t> data) -> bool {
+                size_t off = 0;
+                while (off < data.size()) {
+                    if (sfill == 0) {
+                        std::unique_lock<std::mutex> lk(qmtx);
+                        qcv.wait(lk, [&]() { return !chunks[slot].ready || stop_prod; });
+                        if (stop_prod) return false;
+                    }
+                    size_t take = std::min(data.size() - off, CHUNK_SZ - sfill);
+                    std::memcpy(chunks[slot].data.data() + sfill, data.data() + off, take);
+                    sfill += take;
+                    off += take;
+                    if (sfill == CHUNK_SZ) {
+                        {
+                            std::lock_guard<std::mutex> lk(qmtx);
+                            chunks[slot].len = sfill;
+                            chunks[slot].eof = false;
+                            chunks[slot].ready = true;
+                        }
+                        qcv.notify_one();
+                        slot ^= 1;
+                        sfill = 0;
+                    }
+                }
+                return true;
+            };
+
+            bool ran_par = false;
+            bool emitted_any = false;
+            if (compressed.size() >= 2ULL * 1024 * 1024 && ThreadPool::global().num_threads() > 1) {
+                ran_par = filters::inflate_parallel_streaming(compressed, [&](std::span<const uint8_t> ch, size_t) -> bool {
+                    if (!ch.empty()) emitted_any = true;
+                    return push_bytes(ch);
+                }, 16ULL * 1024 * 1024);
             }
-            size_t got = inf.read(chunks[slot].data.data(), CHUNK_SZ);
-            bool is_eof = (got == 0 || inf.eof() || inf.error());
-            {
-                std::lock_guard<std::mutex> lk(qmtx);
-                chunks[slot].len = got;
-                chunks[slot].eof = is_eof;
-                chunks[slot].ready = true;
+            if (!ran_par && !emitted_any) {
+                filters::InflateStream inf;
+                inf.reset(compressed);
+                std::vector<uint8_t> tmp(CHUNK_SZ);
+                while (true) {
+                    size_t got = inf.read(tmp.data(), CHUNK_SZ);
+                    if (got > 0 && !push_bytes(std::span<const uint8_t>(tmp.data(), got))) return;
+                    if (got == 0 || inf.eof() || inf.error()) break;
+                }
             }
-            qcv.notify_one();
-            if (is_eof) return;
-            slot ^= 1;
+        } catch (...) {
         }
+        {
+            std::unique_lock<std::mutex> lk(qmtx);
+            qcv.wait(lk, [&]() { return !chunks[slot].ready || stop_prod; });
+            if (stop_prod) return;
+            chunks[slot].len = sfill;
+            chunks[slot].eof = true;
+            chunks[slot].ready = true;
+        }
+        qcv.notify_one();
     });
     struct ProdJoin {
         std::mutex& m; std::condition_variable& cv; bool& stop; std::thread& t;
@@ -3904,42 +5437,44 @@ void Interpreter::run_stream_inflate(std::span<const uint8_t> compressed, const 
                                     path_.verbs.size() == 2 && path_.verbs[0] == raster::Path::Verb::MoveTo &&
                                     path_.verbs[1] == raster::Path::Verb::LineTo &&
                                     clip_chain_.empty() && !mdash_.active);
-                    if (was_seg && prepare_fast_dot() &&
-                        draw_fast_micro_seg(path_.pts[0].x, path_.pts[0].y, path_.pts[1].x, path_.pts[1].y)) {
-                        path_.clear();
-                        path_ubox_ = Rect::empty();
-                        has_cur_pt_ = false;
-                        n_fnums = 0;
-                        const uint8_t* bd = buf.data();
-                        uint64_t burst = 0;
-                        while (true) {
-                            if (!eof_inf && pos + 256 > fill) { ensure_bytes(); bd = buf.data(); }
-                            size_t save = pos;
-                            while (pos < fill && bd[pos] <= ' ') ++pos;
-                            if (pos >= fill) break;
-                            double x1, y1, x2, y2;
-                            if (!fast_parse_number(bd, fill, pos, x1)) { pos = save; break; }
-                            while (pos < fill && bd[pos] <= ' ') ++pos;
-                            if (!fast_parse_number(bd, fill, pos, y1)) { pos = save; break; }
-                            while (pos < fill && bd[pos] <= ' ') ++pos;
-                            if (pos >= fill || bd[pos] != 'm' || (pos + 1 < fill && !is_pdf_delim_fast(bd[pos + 1]))) { pos = save; break; }
-                            ++pos;
-                            while (pos < fill && bd[pos] <= ' ') ++pos;
-                            if (!fast_parse_number(bd, fill, pos, x2)) { pos = save; break; }
-                            while (pos < fill && bd[pos] <= ' ') ++pos;
-                            if (!fast_parse_number(bd, fill, pos, y2)) { pos = save; break; }
-                            while (pos < fill && bd[pos] <= ' ') ++pos;
-                            if (pos >= fill || bd[pos] != 'l' || (pos + 1 < fill && !is_pdf_delim_fast(bd[pos + 1]))) { pos = save; break; }
-                            ++pos;
-                            while (pos < fill && bd[pos] <= ' ') ++pos;
-                            if (pos >= fill || bd[pos] != 'S' || (pos + 1 < fill && !is_pdf_delim_fast(bd[pos + 1]))) { pos = save; break; }
-                            ++pos;
-                            if (!draw_fast_micro_seg(x1, y1, x2, y2)) { pos = save; break; }
-                            if ((++burst & 4095ULL) == 0ULL) {
-                                if (!budget_.charge_ops(4096 * 3)) break;
+                    if (was_seg && prepare_fast_dot()) {
+                        if (!pending_fills_.empty()) flush_pending_fills();
+                        if (draw_fast_micro_seg(path_.pts[0].x, path_.pts[0].y, path_.pts[1].x, path_.pts[1].y)) {
+                            path_.clear();
+                            path_ubox_ = Rect::empty();
+                            has_cur_pt_ = false;
+                            n_fnums = 0;
+                            const uint8_t* bd = buf.data();
+                            uint64_t burst = 0;
+                            while (true) {
+                                if (!eof_inf && pos + 256 > fill) { ensure_bytes(); bd = buf.data(); }
+                                size_t save = pos;
+                                while (pos < fill && bd[pos] <= ' ') ++pos;
+                                if (pos >= fill) break;
+                                double x1, y1, x2, y2;
+                                if (!fast_parse_number(bd, fill, pos, x1)) { pos = save; break; }
+                                while (pos < fill && bd[pos] <= ' ') ++pos;
+                                if (!fast_parse_number(bd, fill, pos, y1)) { pos = save; break; }
+                                while (pos < fill && bd[pos] <= ' ') ++pos;
+                                if (pos >= fill || bd[pos] != 'm' || (pos + 1 < fill && !is_pdf_delim_fast(bd[pos + 1]))) { pos = save; break; }
+                                ++pos;
+                                while (pos < fill && bd[pos] <= ' ') ++pos;
+                                if (!fast_parse_number(bd, fill, pos, x2)) { pos = save; break; }
+                                while (pos < fill && bd[pos] <= ' ') ++pos;
+                                if (!fast_parse_number(bd, fill, pos, y2)) { pos = save; break; }
+                                while (pos < fill && bd[pos] <= ' ') ++pos;
+                                if (pos >= fill || bd[pos] != 'l' || (pos + 1 < fill && !is_pdf_delim_fast(bd[pos + 1]))) { pos = save; break; }
+                                ++pos;
+                                while (pos < fill && bd[pos] <= ' ') ++pos;
+                                if (pos >= fill || bd[pos] != 'S' || (pos + 1 < fill && !is_pdf_delim_fast(bd[pos + 1]))) { pos = save; break; }
+                                ++pos;
+                                if (!draw_fast_micro_seg(x1, y1, x2, y2)) { pos = save; break; }
+                                if ((++burst & 4095ULL) == 0ULL) {
+                                    if (!budget_.charge_ops(4096 * 3)) break;
+                                }
                             }
+                            continue;
                         }
-                        continue;
                     }
                     paint_path(false, raster::FillRule::NonZero, true, resources, depth);
                     n_fnums = 0; continue;
@@ -3949,7 +5484,7 @@ void Interpreter::run_stream_inflate(std::span<const uint8_t> compressed, const 
                     // Tight sub-2px axis-aligned micro-rect burst scanner (helipuerto & abismo millions of `x y w h re f`!)
                     bool can_rect = (!pending_clip_ && oc_hidden_depth_ == 0 && !gs_.clip.empty &&
                                      clip_chain_.empty() && !mdash_.active &&
-                                     gs_.blend_mode == comp::BlendMode::Normal && !gs_.smask && !surf_->knockout &&
+                                     gs_.blend_mode == comp::BlendMode::Normal && !has_smask() && !surf_->knockout &&
                                      !(in_type3_ && !type3_colored_) &&
                                      gs_.fill_cs->kind != color::ColorSpace::Kind::Pattern &&
                                      !(gs_.fill_cs->kind == color::ColorSpace::Kind::Separation && gs_.fill_cs->sep_name == "None") &&
@@ -3962,6 +5497,7 @@ void Interpreter::run_stream_inflate(std::span<const uint8_t> compressed, const 
                                      path_.pts[0].y == path_.pts[1].y && path_.pts[1].x == path_.pts[2].x &&
                                      path_.pts[2].y == path_.pts[3].y && path_.pts[3].x == path_.pts[0].x);
                     if (can_rect) {
+                        if (!pending_fills_.empty()) flush_pending_fills();
                         RGBA fcol = gs_.current_fill_rgba();
                         double rx = path_.pts[0].x, ry = path_.pts[0].y;
                         double rw = path_.pts[1].x - rx, rh = path_.pts[2].y - ry;
@@ -4008,7 +5544,7 @@ void Interpreter::run_stream_inflate(std::span<const uint8_t> compressed, const 
                 if (o0 == 'n') { paint_path(false, raster::FillRule::NonZero, false, resources, depth); n_fnums = 0; continue; }
                 if (o0 == 'W') { pending_clip_ = true; pending_clip_rule_ = raster::FillRule::NonZero; n_fnums = 0; continue; }
                 if (o0 == 'q') {
-                    if (gstack_.size() < 256) {
+                    if (gstack_.size() < 4096) {
                         gstack_.push_back(gs_);
                         if (!clip_chain_.empty()) ++deferred_q_depth_;
                         if (mdash_.active) ++mdash_.q_depth;
@@ -4016,6 +5552,7 @@ void Interpreter::run_stream_inflate(std::span<const uint8_t> compressed, const 
                     n_fnums = 0; continue;
                 }
                 if (o0 == 'Q') {
+                    if (!pending_fills_.empty()) flush_pending_fills();
                     if (mdash_.active) {
                         if (mdash_.q_depth > 0) --mdash_.q_depth;
                         else flush_micro_dash();
@@ -4025,7 +5562,7 @@ void Interpreter::run_stream_inflate(std::span<const uint8_t> compressed, const 
                     } else if (!clip_chain_.empty()) {
                         flush_clip_chain();
                     }
-                    if (!gstack_.empty()) { gs_ = std::move(gstack_.back()); gstack_.pop_back(); }
+                    if (!gstack_.empty()) { gs_ = std::move(gstack_.back()); gstack_.pop_back(); last_tf_name_.clear(); }
                     n_fnums = 0; continue;
                 }
                 if (o0 == 'w' && n_fnums >= 1) {
@@ -4081,17 +5618,121 @@ void Interpreter::run_stream_inflate(std::span<const uint8_t> compressed, const 
                     n_fnums = 0; continue;
                 }
                 if (op == "BT") {
+                    if (!pending_fills_.empty()) flush_pending_fills();
                     if (!clip_chain_.empty()) flush_clip_chain();
                     tm_ = Mat::identity(); tlm_ = Mat::identity();
                     text_clip_path_.clear(); has_text_clip_ = false;
-                    n_fnums = 0; continue;
+                    n_fnums = 0;
+                    // Fast inline skip for microscopic text blocks (e.g. abismo 1.4M sub-0.55px map labels!)
+                    const double hsc_eff = std::max(1.0, std::abs(gs_.horiz_scale) / 100.0);
+                    if (gs_.text_render_mode < 4 && !last_tf_name_.empty() &&
+                        std::abs(gs_.font_size) * hsc_eff * gs_.ctm.max_scale() < 0.55 &&
+                        (gs_.font == nullptr || (!gs_.font->vertical && gs_.font->kind != font::Font::Kind::Type3))) {
+                        const double ctm_sc = gs_.ctm.max_scale() * hsc_eff;
+                        uint64_t bt_burst = 0;
+                        while (true) {
+                            if (!eof_inf && pos + 512 > fill) ensure_bytes();
+                            const uint8_t* bd = buf.data();
+                            size_t scan = pos;
+                            double cur_fs = gs_.font_size;
+                            double cur_tscale = 1.0;
+                            bool can_skip = true;
+                            bool found_et = false;
+                            double num_hist[6]{};
+                            int nh = 0;
+                            std::string_view seen_fn;
+                            while (scan < fill && scan < pos + 4096 && can_skip) {
+                                while (scan < fill) {
+                                    if (bd[scan] <= ' ') { ++scan; continue; }
+                                    if (bd[scan] == '%') {
+                                        while (scan < fill && bd[scan] != '\n' && bd[scan] != '\r') ++scan;
+                                        continue;
+                                    }
+                                    break;
+                                }
+                                if (scan >= fill) break;
+                                uint8_t ch = bd[scan];
+                                if (ch == '(') {
+                                    ++scan;
+                                    int pdep = 1;
+                                    while (scan < fill && pdep > 0) {
+                                        if (bd[scan] == '\\') scan += (scan + 1 < fill) ? 2 : 1;
+                                        else { if (bd[scan] == '(') ++pdep; else if (bd[scan] == ')') --pdep; ++scan; }
+                                    }
+                                    continue;
+                                }
+                                if (ch == '<') {
+                                    if (scan + 1 < fill && bd[scan + 1] == '<') { can_skip = false; break; }
+                                    ++scan;
+                                    while (scan < fill && bd[scan] != '>') ++scan;
+                                    if (scan < fill) ++scan;
+                                    continue;
+                                }
+                                if (ch == '[' || ch == ']') { ++scan; continue; }
+                                if (ch == '/') {
+                                    ++scan;
+                                    size_t ns = scan;
+                                    while (scan < fill && !is_pdf_delim_fast(bd[scan])) ++scan;
+                                    seen_fn = std::string_view(reinterpret_cast<const char*>(bd + ns), scan - ns);
+                                    continue;
+                                }
+                                double nv;
+                                size_t nsave = scan;
+                                if (fast_parse_number(bd, fill, scan, nv)) {
+                                    if (nh < 6) num_hist[nh++] = nv;
+                                    continue;
+                                }
+                                scan = nsave;
+                                size_t tok_s = scan;
+                                while (scan < fill && !is_pdf_delim_fast(bd[scan])) ++scan;
+                                if (scan == tok_s) { can_skip = false; break; }
+                                std::string_view tk(reinterpret_cast<const char*>(bd + tok_s), scan - tok_s);
+                                if (tk == "ET") { found_et = true; break; }
+                                if (tk == "Tf" && nh >= 1) {
+                                    if (!seen_fn.empty() && seen_fn != last_tf_name_) { can_skip = false; break; }
+                                    cur_fs = num_hist[nh - 1];
+                                    if (std::abs(cur_fs) * cur_tscale * ctm_sc >= 0.55) { can_skip = false; break; }
+                                } else if (tk == "Tm" && nh >= 4) {
+                                    cur_tscale = std::max(std::hypot(num_hist[0], num_hist[1]), std::hypot(num_hist[2], num_hist[3]));
+                                    if (std::abs(cur_fs) * cur_tscale * ctm_sc >= 0.55) { can_skip = false; break; }
+                                } else if (tk == "Td" || tk == "T*" || tk == "Tj" || tk == "TJ" || tk == "'") {
+                                    // Pure positioning/show ops with no persistent GState side-effects outside BT..ET
+                                } else {
+                                    can_skip = false; break;
+                                }
+                                nh = 0;
+                            }
+                            if (found_et && can_skip && std::abs(cur_fs) * cur_tscale * ctm_sc < 0.55) {
+                                gs_.font_size = cur_fs;
+                                pos = scan;
+                                if ((++bt_burst & 4095ULL) == 0ULL) {
+                                    if (!budget_.charge_ops(4096 * 4)) break;
+                                }
+                                size_t p2 = pos;
+                                while (p2 < fill && bd[p2] <= ' ') ++p2;
+                                if (p2 + 2 <= fill && (p2 + 2 < fill || eof_inf) &&
+                                    bd[p2] == 'B' && bd[p2 + 1] == 'T' &&
+                                    (p2 + 2 == fill || is_pdf_delim_fast(bd[p2 + 2]))) {
+                                    pos = p2 + 2;
+                                    continue;
+                                }
+                                break;
+                            }
+                            break;
+                        }
+                    }
+                    continue;
                 }
                 if (op == "ET") {
                     if (has_text_clip_) {
-                        raster::CoverageMask cov;
-                        raster::rasterize_fill(text_clip_path_, Mat::identity(), raster::FillRule::NonZero,
-                                               surf_->width, surf_->height, gs_.clip.bbox, cov);
-                        comp::clip_intersect(gs_.clip, cov, surf_->width, surf_->height);
+                        uint64_t tsig = hash_clip_path(text_clip_path_, Mat::identity(), raster::FillRule::NonZero);
+                        if (tsig == 0 || tsig != gs_.last_clip_sig) {
+                            raster::CoverageMask cov;
+                            raster::rasterize_fill(text_clip_path_, Mat::identity(), raster::FillRule::NonZero,
+                                                   surf_->width, surf_->height, gs_.clip.bbox, cov);
+                            comp::clip_intersect(gs_.clip, cov, surf_->width, surf_->height);
+                            gs_.last_clip_sig = tsig;
+                        }
                         text_clip_path_.clear(); has_text_clip_ = false;
                     }
                     n_fnums = 0; continue;
@@ -4133,12 +5774,59 @@ void Interpreter::run_stream_inflate(std::span<const uint8_t> compressed, const 
         exec_op(op, ops, resources, buf.data(), fill, pos, depth);
         ops.clear();
     }
-    if (depth > 0 && !clip_chain_.empty()) flush_clip_chain();
+    if (depth > 0) {
+        if (!pending_fills_.empty()) flush_pending_fills();
+        if (!clip_chain_.empty()) flush_clip_chain();
+        if (mdash_.active) flush_micro_dash();
+    }
 }
 
 void Interpreter::render_annotations(const pdf::PdfObj& page_obj) {
+    if (!pending_fills_.empty()) flush_pending_fills();
     pdf::PdfObj annots = doc_.dict_get_resolved(page_obj, "Annots");
     if (!annots.is_array()) return;
+
+    pdf::PdfObj acro = doc_.dict_get_resolved(doc_.catalog(), "AcroForm");
+    bool need_ap = acro.is_dict() && doc_.dict_get_resolved(acro, "NeedAppearances").as_bool(false);
+    pdf::PdfObj acro_dr = acro.is_dict() ? doc_.dict_get_resolved(acro, "DR") : pdf::PdfObj::make_null();
+    std::string acro_da = acro.is_dict() ? doc_.dict_get_resolved(acro, "DA").sval : std::string();
+
+    auto inherit_field = [&](const pdf::PdfObj& an, std::string_view key) -> pdf::PdfObj {
+        pdf::PdfObj cur = an;
+        for (int hop = 0; hop < 8 && cur.is_dict(); ++hop) {
+            pdf::PdfObj v = doc_.dict_get_resolved(cur, key);
+            if (!v.is_null()) return v;
+            cur = doc_.dict_get_resolved(cur, "Parent");
+        }
+        return pdf::PdfObj::make_null();
+    };
+
+    auto parse_color_arr = [&](const pdf::PdfObj& arr, RGBA& out_c) -> bool {
+        if (!arr.is_array() || arr.arr->empty()) return false;
+        size_t n = arr.arr->size();
+        if (n == 1) {
+            float g = static_cast<float>(clamp01d(doc_.resolve((*arr.arr)[0]).as_num(0.0)));
+            out_c = {g, g, g, 1.0f};
+            return true;
+        } else if (n == 3) {
+            out_c = {
+                static_cast<float>(clamp01d(doc_.resolve((*arr.arr)[0]).as_num(0.0))),
+                static_cast<float>(clamp01d(doc_.resolve((*arr.arr)[1]).as_num(0.0))),
+                static_cast<float>(clamp01d(doc_.resolve((*arr.arr)[2]).as_num(0.0))),
+                1.0f
+            };
+            return true;
+        } else if (n >= 4) {
+            float r, g, b;
+            color::cmyk_to_rgb(doc_.resolve((*arr.arr)[0]).as_num(0.0),
+                               doc_.resolve((*arr.arr)[1]).as_num(0.0),
+                               doc_.resolve((*arr.arr)[2]).as_num(0.0),
+                               doc_.resolve((*arr.arr)[3]).as_num(0.0), r, g, b);
+            out_c = {r, g, b, 1.0f};
+            return true;
+        }
+        return false;
+    };
 
     int limit = std::min<int>(static_cast<int>(annots.arr->size()), 2048);
     for (int i = 0; i < limit; ++i) {
@@ -4148,46 +5836,338 @@ void Interpreter::render_annotations(const pdf::PdfObj& page_obj) {
         // Check /F flags: bit 2 = Hidden, bit 6 = NoView
         int flags = static_cast<int>(doc_.dict_get_resolved(an, "F").as_int(0));
         if ((flags & 2) || (flags & 32)) continue;
-
-        pdf::PdfObj ap = doc_.dict_get_resolved(an, "AP");
-        if (!ap.is_dict()) continue;
-        pdf::PdfObj n_ap = doc_.dict_get_resolved(ap, "N");
-        if (n_ap.is_dict()) {
-            pdf::PdfObj as = doc_.dict_get_resolved(an, "AS");
-            if (as.is_name()) n_ap = doc_.dict_get_resolved(n_ap, as.sval);
+        if (const pdf::PdfObj* oc = an.dict_get("OC")) {
+            if (!doc_.is_ocg_visible(*oc)) continue;
         }
-        if (!n_ap.is_stream()) continue;
 
         Rect annot_rect;
         if (!an.dict_get("Rect") || !doc_.parse_rect(*an.dict_get("Rect"), annot_rect)) continue;
+        if (annot_rect.width() <= 0.0 || annot_rect.height() <= 0.0) continue;
 
-        Rect ap_bbox{0, 0, annot_rect.width(), annot_rect.height()};
-        if (const pdf::PdfObj* bb = n_ap.dict_get("BBox")) doc_.parse_rect(*bb, ap_bbox);
+        std::string subtype = doc_.dict_get_resolved(an, "Subtype").sval;
 
-        Mat ap_mat = Mat::identity();
-        if (const pdf::PdfObj* mo = n_ap.dict_get("Matrix")) {
-            pdf::PdfObj ma = doc_.resolve(*mo);
-            if (ma.is_array() && ma.arr->size() >= 6) {
-                ap_mat = {doc_.resolve((*ma.arr)[0]).as_num(1.0), doc_.resolve((*ma.arr)[1]).as_num(0.0),
-                          doc_.resolve((*ma.arr)[2]).as_num(0.0), doc_.resolve((*ma.arr)[3]).as_num(1.0),
-                          doc_.resolve((*ma.arr)[4]).as_num(0.0), doc_.resolve((*ma.arr)[5]).as_num(0.0)};
+        pdf::PdfObj n_ap = pdf::PdfObj::make_null();
+        pdf::PdfObj ap = doc_.dict_get_resolved(an, "AP");
+        std::string w_ft = (subtype == "Widget") ? inherit_field(an, "FT").sval : std::string();
+        int w_ff = (subtype == "Widget") ? static_cast<int>(inherit_field(an, "Ff").as_int(0)) : 0;
+        bool bypass_ap = (need_ap && subtype == "Widget" &&
+                          (w_ft == "Tx" || w_ft == "Ch" || (w_ft == "Btn" && !(w_ff & (1 << 16)))));
+        if (ap.is_dict() && !bypass_ap) {
+            n_ap = doc_.dict_get_resolved(ap, "N");
+            if (n_ap.is_dict()) {
+                pdf::PdfObj as = doc_.dict_get_resolved(an, "AS");
+                if (as.is_name()) n_ap = doc_.dict_get_resolved(n_ap, as.sval);
             }
         }
-        Rect mapped_bb = ap_mat.map_rect(ap_bbox);
-        double sx = mapped_bb.width() > 1e-9 ? (annot_rect.width() / mapped_bb.width()) : 1.0;
-        double sy = mapped_bb.height() > 1e-9 ? (annot_rect.height() / mapped_bb.height()) : 1.0;
-        Mat fit{sx, 0, 0, sy, annot_rect.x0 - mapped_bb.x0 * sx, annot_rect.y0 - mapped_bb.y0 * sy};
 
+        if (n_ap.is_stream()) {
+            Rect ap_bbox{0, 0, annot_rect.width(), annot_rect.height()};
+            if (const pdf::PdfObj* bb = n_ap.dict_get("BBox")) doc_.parse_rect(*bb, ap_bbox);
+
+            Mat ap_mat = Mat::identity();
+            if (const pdf::PdfObj* mo = n_ap.dict_get("Matrix")) {
+                pdf::PdfObj ma = doc_.resolve(*mo);
+                if (ma.is_array() && ma.arr->size() >= 6) {
+                    Mat cand{doc_.resolve((*ma.arr)[0]).as_num(1.0), doc_.resolve((*ma.arr)[1]).as_num(0.0),
+                             doc_.resolve((*ma.arr)[2]).as_num(0.0), doc_.resolve((*ma.arr)[3]).as_num(1.0),
+                             doc_.resolve((*ma.arr)[4]).as_num(0.0), doc_.resolve((*ma.arr)[5]).as_num(0.0)};
+                    if (cand.is_finite()) ap_mat = cand;
+                }
+            }
+            Rect mapped_bb = ap_mat.map_rect(ap_bbox);
+            double sx = mapped_bb.width() > 1e-9 ? (annot_rect.width() / mapped_bb.width()) : 1.0;
+            double sy = mapped_bb.height() > 1e-9 ? (annot_rect.height() / mapped_bb.height()) : 1.0;
+            Mat fit{sx, 0, 0, sy, annot_rect.x0 - mapped_bb.x0 * sx, annot_rect.y0 - mapped_bb.y0 * sy};
+
+            GState saved = gs_;
+            gs_.ctm = fit.concat(page_to_dev_);
+            draw_form_xobject(n_ap, pdf::PdfObj::make_null(), 1);
+            gs_ = std::move(saved);
+            continue;
+        }
+
+        // Synthesize appearance when /AP /N is missing (or /NeedAppearances true)
         GState saved = gs_;
-        gs_.ctm = fit.concat(page_to_dev_);
-        draw_form_xobject(n_ap, pdf::PdfObj::make_null(), 1);
+        gs_ = GState{};
+        gs_.ctm = page_to_dev_;
+        gs_.clip = saved.clip;
+        double ca = clamp01d(doc_.dict_get_resolved(an, "CA").as_num(1.0));
+        gs_.fill_alpha = static_cast<float>(ca);
+        gs_.stroke_alpha = static_cast<float>(ca);
+
+        RGBA col{0, 0, 0, 1};
+        bool has_col = parse_color_arr(doc_.dict_get_resolved(an, "C"), col);
+        RGBA icol{0, 0, 0, 1};
+        bool has_icol = parse_color_arr(doc_.dict_get_resolved(an, "IC"), icol);
+
+        double bw = 1.0;
+        pdf::PdfObj bs = doc_.dict_get_resolved(an, "BS");
+        if (bs.is_dict()) {
+            bw = std::max(0.0, doc_.dict_get_resolved(bs, "W").as_num(1.0));
+        } else {
+            pdf::PdfObj brd = doc_.dict_get_resolved(an, "Border");
+            if (brd.is_array() && brd.arr->size() >= 3) {
+                bw = std::max(0.0, doc_.resolve((*brd.arr)[2]).as_num(1.0));
+            }
+        }
+        gs_.stroke.width = bw;
+
+        auto set_fill_rgb = [&](const RGBA& c) {
+            gs_.fill_cs = color::make_device_rgb();
+            gs_.fill_comps[0] = c.r; gs_.fill_comps[1] = c.g; gs_.fill_comps[2] = c.b;
+            gs_.fill_pat.active = false;
+        };
+        auto set_stroke_rgb = [&](const RGBA& c) {
+            gs_.stroke_cs = color::make_device_rgb();
+            gs_.stroke_comps[0] = c.r; gs_.stroke_comps[1] = c.g; gs_.stroke_comps[2] = c.b;
+            gs_.stroke_pat.active = false;
+        };
+
+        if (subtype == "Widget") {
+            pdf::PdfObj mk = doc_.dict_get_resolved(an, "MK");
+            if (mk.is_dict()) {
+                RGBA bg{}, bc{};
+                if (parse_color_arr(doc_.dict_get_resolved(mk, "BG"), bg)) {
+                    set_fill_rgb(bg);
+                    path_.clear();
+                    path_.add_rect(annot_rect.x0, annot_rect.y0, annot_rect.width(), annot_rect.height());
+                    paint_path(true, raster::FillRule::NonZero, false, pdf::PdfObj::make_null(), 1);
+                }
+                if (parse_color_arr(doc_.dict_get_resolved(mk, "BC"), bc) && bw > 0.0) {
+                    set_stroke_rgb(bc);
+                    path_.clear();
+                    path_.add_rect(annot_rect.x0 + bw * 0.5, annot_rect.y0 + bw * 0.5,
+                                   std::max(0.0, annot_rect.width() - bw), std::max(0.0, annot_rect.height() - bw));
+                    paint_path(false, raster::FillRule::NonZero, true, pdf::PdfObj::make_null(), 1);
+                }
+            }
+            std::string ft = inherit_field(an, "FT").sval;
+            pdf::PdfObj val = inherit_field(an, "V");
+            int ff = static_cast<int>(inherit_field(an, "Ff").as_int(0));
+            if (ft == "Btn") {
+                bool is_push = (ff & (1 << 16)) != 0;
+                bool is_radio = (ff & (1 << 15)) != 0;
+                pdf::PdfObj as = doc_.dict_get_resolved(an, "AS");
+                std::string state = as.is_name() ? as.sval : (val.is_name() ? val.sval : "");
+                if (!is_push && !state.empty() && state != "Off") {
+                    set_fill_rgb({0, 0, 0, 1});
+                    set_stroke_rgb({0, 0, 0, 1});
+                    if (is_radio) {
+                        double cx = 0.5 * (annot_rect.x0 + annot_rect.x1);
+                        double cy = 0.5 * (annot_rect.y0 + annot_rect.y1);
+                        double r = 0.3 * std::min(annot_rect.width(), annot_rect.height());
+                        path_.clear();
+                        path_.move_to(cx + r, cy);
+                        for (int k = 1; k <= 16; ++k) {
+                            double a = k * 2.0 * 3.14159265358979323846 / 16.0;
+                            path_.line_to(cx + r * std::cos(a), cy + r * std::sin(a));
+                        }
+                        path_.close();
+                        paint_path(true, raster::FillRule::NonZero, false, pdf::PdfObj::make_null(), 1);
+                    } else {
+                        gs_.stroke.width = std::max(1.2, std::min(annot_rect.width(), annot_rect.height()) * 0.14);
+                        path_.clear();
+                        path_.move_to(annot_rect.x0 + annot_rect.width() * 0.2, annot_rect.y0 + annot_rect.height() * 0.5);
+                        path_.line_to(annot_rect.x0 + annot_rect.width() * 0.42, annot_rect.y0 + annot_rect.height() * 0.25);
+                        path_.line_to(annot_rect.x0 + annot_rect.width() * 0.82, annot_rect.y0 + annot_rect.height() * 0.78);
+                        paint_path(false, raster::FillRule::NonZero, true, pdf::PdfObj::make_null(), 1);
+                    }
+                }
+            } else if ((ft == "Tx" || ft == "Ch") && val.is_string() && !val.sval.empty()) {
+                std::string text = val.sval;
+                // Strip UTF-16BE BOM to basic Latin-1 for widget synthesis
+                if (text.size() >= 2 && static_cast<uint8_t>(text[0]) == 0xFE && static_cast<uint8_t>(text[1]) == 0xFF) {
+                    std::string ascii;
+                    for (size_t k = 2; k + 1 < text.size(); k += 2) {
+                        uint16_t ch = (static_cast<uint16_t>(static_cast<uint8_t>(text[k])) << 8) |
+                                      static_cast<uint8_t>(text[k + 1]);
+                        ascii.push_back(ch < 256 ? static_cast<char>(ch) : '?');
+                    }
+                    text = std::move(ascii);
+                }
+                if (ff & (1 << 13)) text.assign(text.size(), '*'); // Password field
+                std::string da = inherit_field(an, "DA").sval;
+                if (da.empty()) da = acro_da;
+                // Run /DA to set font, size, color (default Helvetica 10pt black)
+                gs_.font = std::make_shared<font::Font>();
+                gs_.font->kind = font::Font::Kind::Standard14;
+                gs_.font->base_font = "Helvetica";
+                gs_.font_size = 0.0;
+                set_fill_rgb({0, 0, 0, 1});
+                if (!da.empty()) {
+                    size_t gs_depth0 = gstack_.size();
+                    size_t oc_depth0 = oc_stack_.size();
+                    int oc_hid0 = oc_hidden_depth_;
+                    run_stream(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(da.data()), da.size()),
+                               acro_dr, 1);
+                    if (gstack_.size() > gs_depth0) gstack_.resize(gs_depth0);
+                    if (oc_stack_.size() > oc_depth0) oc_stack_.resize(oc_depth0);
+                    oc_hidden_depth_ = oc_hid0;
+                }
+                if (!std::isfinite(gs_.font_size) || gs_.font_size <= 0.0) {
+                    gs_.font_size = std::clamp(annot_rect.height() * 0.65, 6.0, 14.0);
+                } else {
+                    gs_.font_size = std::clamp(gs_.font_size, 4.0, 72.0);
+                }
+                // Clip to widget rect and draw text
+                raster::Path clip_p;
+                clip_p.add_rect(annot_rect.x0, annot_rect.y0, annot_rect.width(), annot_rect.height());
+                raster::CoverageMask ccov;
+                raster::rasterize_fill(clip_p, gs_.ctm, raster::FillRule::NonZero,
+                                       surf_->width, surf_->height, gs_.clip.bbox, ccov);
+                comp::clip_intersect(gs_.clip, ccov, surf_->width, surf_->height);
+
+                int q_align = static_cast<int>(inherit_field(an, "Q").as_int(0));
+                bool multiline = (ff & (1 << 12)) != 0;
+                double pad = std::max(2.0, bw + 1.0);
+                auto draw_aligned_line = [&](std::string_view line, double ty) {
+                    double tx = annot_rect.x0 + pad;
+                    if (q_align > 0 && gs_.font) {
+                        double tw = 0.0;
+                        for (unsigned char ch : line) tw += gs_.font->get_width(ch, ch) * gs_.font_size / 1000.0;
+                        if (q_align == 1) tx = annot_rect.x0 + 0.5 * (annot_rect.width() - tw);
+                        else if (q_align == 2) tx = annot_rect.x1 - pad - tw;
+                    }
+                    tm_ = Mat::translate(tx, ty);
+                    tlm_ = tm_;
+                    draw_text_string(line, acro_dr, 1);
+                };
+                if (multiline) {
+                    double ty = annot_rect.y1 - pad - gs_.font_size;
+                    double line_step = gs_.font_size * 1.2;
+                    size_t ls = 0;
+                    while (ls <= text.size() && ty + gs_.font_size >= annot_rect.y0) {
+                        size_t le = ls;
+                        while (le < text.size() && text[le] != '\r' && text[le] != '\n') ++le;
+                        draw_aligned_line(std::string_view(text.data() + ls, le - ls), ty);
+                        ty -= line_step;
+                        if (le >= text.size()) break;
+                        if (text[le] == '\r' && le + 1 < text.size() && text[le + 1] == '\n') ls = le + 2;
+                        else ls = le + 1;
+                    }
+                } else {
+                    double ty = annot_rect.y0 + 0.5 * (annot_rect.height() - gs_.font_size * 0.72);
+                    draw_aligned_line(text, ty);
+                }
+            }
+        } else if (subtype == "Highlight" || subtype == "Underline" || subtype == "StrikeOut" || subtype == "Squiggly") {
+            RGBA hc = has_col ? col : RGBA{1.0f, 1.0f, 0.0f, 1.0f};
+            pdf::PdfObj qp = doc_.dict_get_resolved(an, "QuadPoints");
+            if (qp.is_array() && qp.arr->size() >= 8) {
+                for (size_t k = 0; k + 7 < qp.arr->size(); k += 8) {
+                    double x1 = doc_.resolve((*qp.arr)[k]).as_num(0), y1 = doc_.resolve((*qp.arr)[k + 1]).as_num(0);
+                    double x2 = doc_.resolve((*qp.arr)[k + 2]).as_num(0), y2 = doc_.resolve((*qp.arr)[k + 3]).as_num(0);
+                    double x3 = doc_.resolve((*qp.arr)[k + 4]).as_num(0), y3 = doc_.resolve((*qp.arr)[k + 5]).as_num(0);
+                    double x4 = doc_.resolve((*qp.arr)[k + 6]).as_num(0), y4 = doc_.resolve((*qp.arr)[k + 7]).as_num(0);
+                    if (subtype == "Highlight") {
+                        gs_.blend_mode = comp::BlendMode::Multiply;
+                        set_fill_rgb(hc);
+                        path_.clear();
+                        path_.move_to(x1, y1); path_.line_to(x2, y2); path_.line_to(x4, y4); path_.line_to(x3, y3); path_.close();
+                        paint_path(true, raster::FillRule::NonZero, false, pdf::PdfObj::make_null(), 1);
+                    } else if (subtype == "Underline" || subtype == "Squiggly") {
+                        set_stroke_rgb(hc);
+                        gs_.stroke.width = std::max(1.0, std::hypot(x1 - x3, y1 - y3) * 0.08);
+                        path_.clear();
+                        path_.move_to(x3, y3); path_.line_to(x4, y4);
+                        paint_path(false, raster::FillRule::NonZero, true, pdf::PdfObj::make_null(), 1);
+                    } else if (subtype == "StrikeOut") {
+                        set_stroke_rgb(hc);
+                        gs_.stroke.width = std::max(1.0, std::hypot(x1 - x3, y1 - y3) * 0.08);
+                        path_.clear();
+                        path_.move_to(0.5 * (x1 + x3), 0.5 * (y1 + y3));
+                        path_.line_to(0.5 * (x2 + x4), 0.5 * (y2 + y4));
+                        paint_path(false, raster::FillRule::NonZero, true, pdf::PdfObj::make_null(), 1);
+                    }
+                }
+            }
+        } else if (subtype == "Square" || subtype == "Circle") {
+            if (has_icol) set_fill_rgb(icol);
+            if (has_col) set_stroke_rgb(col);
+            path_.clear();
+            double ins = bw * 0.5;
+            double rx = annot_rect.x0 + ins, ry = annot_rect.y0 + ins;
+            double rw = std::max(0.0, annot_rect.width() - bw), rh = std::max(0.0, annot_rect.height() - bw);
+            if (subtype == "Square") {
+                path_.add_rect(rx, ry, rw, rh);
+            } else {
+                double cx = rx + rw * 0.5, cy = ry + rh * 0.5;
+                double ax = rw * 0.5, ay = rh * 0.5;
+                path_.move_to(cx + ax, cy);
+                for (int k = 1; k <= 32; ++k) {
+                    double a = k * 2.0 * 3.14159265358979323846 / 32.0;
+                    path_.line_to(cx + ax * std::cos(a), cy + ay * std::sin(a));
+                }
+                path_.close();
+            }
+            paint_path(has_icol, raster::FillRule::NonZero, has_col && bw > 0.0, pdf::PdfObj::make_null(), 1);
+        } else if (subtype == "Line") {
+            pdf::PdfObj ln = doc_.dict_get_resolved(an, "L");
+            if (ln.is_array() && ln.arr->size() >= 4 && has_col) {
+                set_stroke_rgb(col);
+                path_.clear();
+                path_.move_to(doc_.resolve((*ln.arr)[0]).as_num(0), doc_.resolve((*ln.arr)[1]).as_num(0));
+                path_.line_to(doc_.resolve((*ln.arr)[2]).as_num(0), doc_.resolve((*ln.arr)[3]).as_num(0));
+                paint_path(false, raster::FillRule::NonZero, true, pdf::PdfObj::make_null(), 1);
+            }
+        } else if (subtype == "Ink") {
+            pdf::PdfObj il = doc_.dict_get_resolved(an, "InkList");
+            if (il.is_array() && has_col) {
+                set_stroke_rgb(col);
+                for (const auto& st_el : *il.arr) {
+                    pdf::PdfObj pts = doc_.resolve(st_el);
+                    if (!pts.is_array() || pts.arr->size() < 4) continue;
+                    path_.clear();
+                    path_.move_to(doc_.resolve((*pts.arr)[0]).as_num(0), doc_.resolve((*pts.arr)[1]).as_num(0));
+                    for (size_t k = 2; k + 1 < pts.arr->size(); k += 2) {
+                        path_.line_to(doc_.resolve((*pts.arr)[k]).as_num(0), doc_.resolve((*pts.arr)[k + 1]).as_num(0));
+                    }
+                    paint_path(false, raster::FillRule::NonZero, true, pdf::PdfObj::make_null(), 1);
+                }
+            }
+        } else if (subtype == "Stamp") {
+            RGBA sc = has_col ? col : RGBA{0.8f, 0.1f, 0.1f, 1.0f};
+            set_stroke_rgb(sc);
+            set_fill_rgb(sc);
+            gs_.stroke.width = std::max(1.5, annot_rect.height() * 0.06);
+            path_.clear();
+            path_.add_rect(annot_rect.x0 + 2, annot_rect.y0 + 2,
+                           std::max(0.0, annot_rect.width() - 4), std::max(0.0, annot_rect.height() - 4));
+            paint_path(false, raster::FillRule::NonZero, true, pdf::PdfObj::make_null(), 1);
+            std::string sname = doc_.dict_get_resolved(an, "Name").sval;
+            if (sname.empty()) sname = "Draft";
+            gs_.font = std::make_shared<font::Font>();
+            gs_.font->kind = font::Font::Kind::Standard14;
+            gs_.font->base_font = "Helvetica-Bold";
+            gs_.font_size = std::clamp(annot_rect.height() * 0.45, 6.0, 28.0);
+            tm_ = Mat::translate(annot_rect.x0 + 6.0, annot_rect.y0 + annot_rect.height() * 0.35);
+            tlm_ = tm_;
+            draw_text_string(sname, pdf::PdfObj::make_null(), 1);
+        }
+
         gs_ = std::move(saved);
     }
 }
 
 } // namespace
 
-RenderResult render_page(pdf::Document& doc, int page_num_1based, int side_px) {
+struct RenderContext {
+    RenderCache cache;
+    PixelVec spare_pixels;
+    ByteVec spare_rgb;
+};
+
+void RenderContextDeleter::operator()(RenderContext* p) const noexcept { delete p; }
+
+RenderContextPtr create_context() { return RenderContextPtr(new RenderContext()); }
+
+void recycle_result(RenderContext& ctx, RenderResult&& res) noexcept {
+    if (res.rgb.capacity() >= ctx.spare_rgb.capacity() && res.rgb.capacity() <= 64ULL * 1024 * 1024) {
+        ctx.spare_rgb = std::move(res.rgb);
+    }
+}
+
+RenderResult render_page(pdf::Document& doc, int page_num_1based, int side_px, RenderContext* ctx) {
     RenderResult res;
     pdf::PageInfo pi;
     if (!doc.get_page(page_num_1based, pi, res.error)) return res;
@@ -4224,7 +6204,25 @@ RenderResult render_page(pdf::Document& doc, int page_num_1based, int side_px) {
     }
 
     comp::Surface surf;
-    surf.init(wpx, hpx, PremulRGBA::clear());
+    const size_t npix = static_cast<size_t>(wpx) * static_cast<size_t>(hpx);
+    surf.width = wpx;
+    surf.height = hpx;
+    bool reused_pixels = false;
+    if (ctx && !ctx->spare_pixels.empty()) {
+        surf.pixels = std::move(ctx->spare_pixels);
+        reused_pixels = true;
+    }
+    const bool fresh_calloc_zero = (!reused_pixels && npix * sizeof(PremulRGBA) >= 1024ULL * 1024ULL);
+    surf.pixels.resize(npix);
+    if (!fresh_calloc_zero) {
+        if (npix >= 262144) {
+            ThreadPool::global().parallel_for(static_cast<size_t>(hpx), [&](size_t y) {
+                std::memset(surf.pixels.data() + y * static_cast<size_t>(wpx), 0, static_cast<size_t>(wpx) * sizeof(PremulRGBA));
+            });
+        } else if (npix > 0) {
+            std::memset(surf.pixels.data(), 0, npix * sizeof(PremulRGBA));
+        }
+    }
 
     Budget budget;
     budget.deadline_sec = now_sec() + 80.0;
@@ -4244,7 +6242,11 @@ RenderResult render_page(pdf::Document& doc, int page_num_1based, int side_px) {
         return false;
     };
 
-    Interpreter interp(doc, surf, page_to_dev, budget);
+    if (ctx) {
+        ctx->cache.smask_cache.clear(); // SMasks are surface-dimension / page-CTM specific
+        ctx->cache.enforce_memory_epoch();
+    }
+    Interpreter interp(doc, surf, page_to_dev, budget, ctx ? &ctx->cache : nullptr);
 
     // Execute page content stream(s): stream large FlateDecode streams directly in 512 KB chunks (< 1 MB RAM!),
     // while preserving array concatenation & empty-stream deduplication (flujo_repetido).
@@ -4296,6 +6298,7 @@ RenderResult render_page(pdf::Document& doc, int page_num_1based, int side_px) {
             if (!content.empty()) interp.run_stream(content, pi.resources, 0);
         }
     }
+    interp.flush_pending_fills();
     interp.flush_clip_chain();
     interp.flush_micro_dash();
     interp.render_annotations(pi.page_obj);
@@ -4304,8 +6307,22 @@ RenderResult render_page(pdf::Document& doc, int page_num_1based, int side_px) {
     res.height = hpx;
     res.w_pt = w_pt;
     res.h_pt = h_pt;
-    res.rgb.resize(static_cast<size_t>(wpx) * hpx * 3);
-    simd::resolve_over_white_rgb8(surf.pixels.data(), res.rgb.data(), wpx * hpx);
+    if (ctx && !ctx->spare_rgb.empty()) {
+        res.rgb = std::move(ctx->spare_rgb);
+    }
+    res.rgb.resize(npix * 3);
+    if (npix >= 262144) {
+        ThreadPool::global().parallel_for(static_cast<size_t>(hpx), [&](size_t y) {
+            simd::resolve_over_white_rgb8(surf.pixels.data() + y * static_cast<size_t>(wpx),
+                                          res.rgb.data() + y * static_cast<size_t>(wpx) * 3,
+                                          wpx);
+        });
+    } else {
+        simd::resolve_over_white_rgb8(surf.pixels.data(), res.rgb.data(), wpx * hpx);
+    }
+    if (ctx && surf.pixels.capacity() <= 64ULL * 1024 * 1024 / sizeof(PremulRGBA)) {
+        ctx->spare_pixels = std::move(surf.pixels);
+    }
     res.ok = true;
     return res;
 }

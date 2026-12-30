@@ -1,116 +1,131 @@
 # OrwinkPDF
 
-A zero-dependency PDF 1.7 / 2.0 rendering engine written from scratch in pure **C++23** (C++ standard library and POSIX only) and built with **FTLC** (or any C++23 compiler via CMake).
+A zero-dependency PDF 1.7 / 2.0 rendering engine written from scratch in pure **C++23** (C++ standard library and POSIX only), targeting **100% pure CPU** execution on both **x86-64 (AVX2)** and **Apple Silicon / ARM64 (NEON)**.
 
-Engineered for visual accuracy, resilience against hostile documents, speed on pathological PDF workloads, and low memory usage on the [pdf-arena](https://pdf-arena.com/) benchmark.
+Uses a **dual-compiler workflow**: **FTLC `0.5.3`** for sub-second development iteration and strict `-Werror -Wperf` checks (`~0.43 s` full rebuild), paired with **Clang 21 / GCC 15 (`-O3 -flto`)** via CMake for maximum runtime performance on benchmarks.
+
+Engineered for visual fidelity, resilience against hostile PDFs, speed on pathological workloads, and low memory usage on the [pdf-arena](https://pdf-arena.com/) benchmark.
 
 ---
 
-## Verified `pdf-arena` Benchmark Results (official seed `4242`, `1008 px`)
+## Verified `pdf-arena` v0.2.0 Benchmark Results (official seed `4242`, `1008 px`)
 
-Built with FTLC `0.4.26` + **PGO** (`--pgo-train`):
+Built with **Clang 21.1.8 (`-O3 -flto`)** via `make release-clang`:
 
-| Category | OrwinkPDF (C++23 + FTLC) | Status |
+| Category | OrwinkPDF v0.2.0 | Status |
 | :--- | :---: | :---: |
-| **Conformance** | **99 / 99** (`100.0%`) | 100% |
-| **Stability (hostile corpus)** | **142 / 142** (`100.0%`) | 0 crashes, 0 hangs, 0 OOM |
+| **Conformance** | **124 / 124** (`100.0%`) | 100% |
+| **Everyday pages** | **400 / 400** (`100.0%`, `15 s` total) | 100% |
+| **Stability (hostile corpus)** | **211 / 211** (`100.0%`) | 0 crashes, 0 hangs, 0 OOM |
 | **Fuzzing** | **150 / 150** (`100.0%`) | 0 crashes, 0 hangs |
-| **ASan + UBSan (`-fsanitize=address,undefined`)** | **292 / 292** (142 hostile + 150 fuzz, Clang 21) | **0 errors, 0 leaks, 0 UB** |
-| **FTLC UBSan (`-fsanitize=undefined`)** | **317 / 317** (142 hostile + 150 fuzz + 25 conformance) | **0 UB, 0 crashes** |
-| **Everyday pages** | **320 / 320** (`100.0%`, `5 s` total) | 100% |
-| **Interactivity — scroll (12 pages)** | **7.63 ms/page** (`dif 0.13–0.16`) | OK |
-| **Interactivity — cold jump** | **10.69 ms** (median) | OK |
-| **Interactivity — 4K zoom (4032×4032)** | **138.15 ms** (`dif 0.67`) | OK |
-| **Interactivity — giant page (`abismo`)** | **5,999 ms** (`testigo_abismo = OK`) | OK |
-| **Monsters** | **17 / 17** (`Peak RSS = 487.0 MB`) | 100% |
+| **ASan + UBSan (`-fsanitize=address,undefined`)** | **0 errors, 0 leaks, 0 UB** (conformance + monsters + hostile) | Clean |
+| **Interactivity — scroll (12 pages)** | **3 ms/page** (`inter = 0.32`) | OK |
+| **Interactivity — cold jump** | **14 ms** (median) | OK |
+| **Interactivity — 4K zoom (4032×4032)** | **101 ms** (`dif = 0.67`) | OK |
+| **Interactivity — giant page (`abismo`)** | **2,211 ms** (`testigo_abismo = OK`) | OK |
+| **Monsters (16 views)** | **16 / 16 `ok`** (`testigos_fallados = []`) | 100% |
 
-> Independent verification on an unseen seed (`99991`): **99/99** conformance and consistent monster timings (`oraculo 0.51s`, `firmamento 0.28s`, `cebolla 0.64s`, `guiones 0.96s`, `fractal 0.56s`), confirming fully general algorithms with zero seed overfitting.
+### Monster Breakdown (`lado_ronda = 1008`, Clang 21 LTO)
 
-### Monster Breakdown (`lado_ronda = 1008`, PGO binary)
-
-| View | Wall Time | Render (`pag`) | Peak RSS | `dif` |
-| :--- | ---: | ---: | ---: | ---: |
-| `fractal` | 0.487 s | 0.479 s | 332.6 MB | 1.1325 |
-| `babel:p1` | 0.235 s | 0.227 s | 177.1 MB | 0.8515 |
-| `babel:p2` (10²⁰× zoom) | **0.278 s** | 0.271 s | 273.9 MB | 0.7636 |
-| `oraculo` | **0.558 s** | 0.550 s | 98.5 MB | 1.4171 |
-| `firmamento` | **0.294 s** | 0.285 s | 125.1 MB | **0.0594** |
-| `enigma` | 1.826 s | 1.816 s | 188.1 MB | **0.0680** |
-| `guiones` | 0.899 s | 0.892 s | 53.1 MB | **0.4981** |
-| `ovillo` | 1.834 s | 1.820 s | **487.0 MB** | 0.5715 |
-| `cebolla` | **0.653 s** | 0.638 s | 213.9 MB | **0.4942** |
-| `pergamino` | **0.016 s** | 0.011 s | 22.1 MB | 0.5378 |
-| `helipuerto` | **2.079 s** | 2.065 s | 219.6 MB | **0.1974** |
-| `abismo` (`testigo` OK) | 5.727 s | 5.713 s | **191.8 MB** | — |
-| `malla` | 1.669 s | 1.657 s | 342.7 MB | — |
-| `infinito:p1` | 0.315 s | 0.191 s | 246.2 MB | 0.4182 |
-| `infinito:p982335` | 0.970 s | 0.840 s | 390.5 MB | 0.6299 |
-| `infinito:p999999` | 1.012 s | 0.840 s | 390.7 MB | 1.2580 |
-| `gigapixel` (6.44 GB RGB) | 13.055 s | 13.048 s | **86.6 MB** | **0.0510** |
-| **Total (17 views)** | **31.905 s** | **31.344 s** | **487.0 MB** | **8.9484** |
+| View | Wall Time | Status |
+| :--- | ---: | :---: |
+| `fractal` | **0.44 s** | `ok` |
+| `gigapixel` (6.44 GB RGB) | **10.72 s** | `ok` |
+| `abismo` | **2.24 s** | `ok` |
+| `malla` (3000×3000 Type 5 lattice) | **0.75 s** | `ok` |
+| `infinito:portada` (1M pages) | **0.44 s** | `ok` |
+| `infinito:aleatoria` | **1.49 s** | `ok` |
+| `infinito:honda` | **1.05 s** | `ok` |
+| `babel:portada` | **0.25 s** | `ok` |
+| `babel:zoom` (10²⁰× zoom) | **0.34 s** | `ok` |
+| `oraculo` | **0.52 s** | `ok` |
+| `firmamento` | **0.34 s** | `ok` |
+| `enigma` | **1.43 s** | `ok` |
+| `guiones` | **0.19 s** | `ok` |
+| `ovillo` | **1.32 s** | `ok` |
+| `cebolla` | **0.75 s** | `ok` |
+| `helipuerto` | **2.97 s** | `ok` |
 
 ---
 
-## Architecture & Key Techniques (`src/`, 28 files, ~19.2k LOC)
+## Compile-Time Comparison (`FTLC 0.5.3` vs `Clang 21` vs `GCC 15`)
 
-- **PDF Parser, Flat XRef & Parallel Compact Page-Tree Index** (`src/pdf.hpp`, `src/pdf.cpp`):
-  Supports classic XRef tables, XRef Streams, Object Streams (`/ObjStm`), incremental updates, and linearized PDFs. Uses a flat `O(1)` object table (`xref_vec_`) with on-demand parallel indexing for million-page trees (`< 1s` random access).
-- **Custom Compression & Image Codecs** (`src/filters.hpp`, `src/filters.cpp`, `src/codec_*.cpp`):
-  - High-throughput incremental `InflateStream` (11-bit primary Huffman table, 64-bit branchless refill, fast `dist==1`, `dist==3` 24-bit RGB, and 8-byte wide copies) paired with **SSE4.1 / AVX2 PNG unfiltering** (4-lane `int16_t` Paeth and AVX2 `Up`). Outperforms system C `zlib` single-threaded on `gigapixel` (6.44 GB uncompressed).
-  - From-scratch decoders for Flate, LZW, ASCII85, ASCIIHex, RunLength, TIFF/PNG predictors, JPEG (baseline/progressive/CMYK/YCCK), CCITT Group 3/4, JBIG2 (text/halftone/generic/refinement + MMR/MQ), JPX, and standard RC4 / AES-128 / AES-256 encryption (V1–V5, R2–R6).
-- **SSA-Compiled PostScript Type 4 Engine + AVX2** (`src/psfn.hpp`, `src/psfn.cpp`):
-  Stack-to-register compiler with algebraic simplification, **AVX2** 4-wide `double` evaluation, straight-line integer vectorization, and **Brent** cycle detection for deep iterative functions and shadings.
-- **Rasterization, Compositing & Geometric Optimizations** (`src/render.cpp`, `src/raster.cpp`, `src/comp.cpp`, `src/shading.cpp`):
-  - **Double-buffered gigapixel image streaming**: dedicated producer thread + page-aligned `madvise(MADV_DONTNEED)` every 16 MB (`86.6 MB` RSS) + exact device-grid box filter with fractional border coverage (`dif = 0.051`).
-  - **Bitmask 2×2 subpixel 8×8-tile monotone clip lattice** (`flush_clip_chain`): 32 bytes per tile + deferred `q`/`Q` no-op tracking (100,000 nested clips in `0.64 s`).
-  - **Parallel continuous-X bucketed rasterizer**: `double` `PreEdge` processed one sub-scanline at a time for bounded memory (`487 MB` peak on `ovillo`).
-  - **Fast micro-primitive burst scanners & non-conflating `MicroDashBatch`**: zero-alloc sub-pixel dot/segment/rect loops and `(geom_cov, ink_cov)` model for dense micro-dashed strokes (`helipuerto 2.07 s`, `guiones dif 0.498`).
-  - **Chunked giant stroke expansion**: splits >65k-verb stroke paths into 16k-verb chunks to keep peak RSS low (`abismo 191.8 MB`).
-  - **Form XObject & Pattern mipmap pyramids** + full isolated/non-isolated Transparency Groups, Soft Masks, and all 16 PDF blend modes.
-  - **Shading Types 1–7**: Type 5 lattice mesh rendered in parallel across disjoint 32-px horizontal bands with zero global vertex buffer (`malla 1.66 s`).
-- **Complete Font Engine** (`src/font.hpp`, `src/font.cpp`):
-  TrueType (`glyf` + composite glyphs), CFF / Type 1C, Type 1 (PFB/eexec), Type 3, CIDFont Type 0/2, ToUnicode CMaps, WinAnsi/MacRoman/Standard/Symbol/ZapfDingbats encodings, and built-in standard font metrics.
+Clean full rebuild of all 18 translation units (~28k LOC of C++23) on an idle 16-thread Linux x86-64 workstation:
+
+| Compiler & Configuration | Wall Time (`real`) | CPU Time (`user + sys`) | Binary Size |
+| :--- | ---: | ---: | ---: |
+| **FTLC 0.5.3** (`-O3`, single invocation) | **0.43 s** | 1.73 s | 1.6 MB |
+| **Clang 21.1.8** (`-O3`, CMake `-j16`) | 12.01 s | 96.24 s | 1.6 MB |
+| **Clang 21.1.8** (`-O3 -flto`, CMake `-j16`) | 13.10 s | 98.07 s | 1.6 MB |
+| **GCC 15.2.0** (`-O3`, CMake `-j16`) | 16.18 s | 106.93 s | 1.8 MB |
+| **GCC 15.2.0** (`-O3 -flto`, CMake `-j16`) | 13.13 s | 117.94 s | 1.7 MB |
+
+FTLC compiles the entire codebase **~28×–37× faster** than Clang/GCC, enabling instant syntax, warning, and `-Wperf` checks during development while Clang/GCC `-O3 -flto` builds the peak-performance benchmark binary.
+
+---
+
+## Architecture & Key Techniques (`src/`, 33 files, ~28k LOC)
+
+- **PDF Parser, Flat XRef, Incremental Trailers & Repair** (`src/pdf.hpp`, `src/pdf.cpp`):
+  Supports classic XRef tables, XRef Streams, Object Streams (`/ObjStm`), incremental `/Prev` trailer backfill, malformed-file XRef & ObjStm repair scanning, linearized PDFs, and an `O(1)` flat object table (`xref_vec_`) with parallel compact page-tree indexing for million-page documents.
+- **Parallel DEFLATE & Pure-CPU Image Codecs** (`src/pinflate.cpp`, `src/filters.cpp`, `src/codec_*.cpp`):
+  - **Speculative Parallel DEFLATE** (`src/pinflate.cpp`): discovers dynamic Huffman block boundaries in parallel across threads, decodes with symbolic back-reference prefixes, and stitches exact sliding-window output with zero-init `ByteVec` buffers and automatic serial `InflateStream` fallback.
+  - **From-scratch codecs**: Flate, LZW, ASCII85, ASCIIHex, RunLength, TIFF/PNG predictors (SSE4.1/AVX2 + ARM64 NEON), JPEG (baseline/progressive/CMYK/YCCK + 8× DC downsampling), CCITT Group 3/4, full **JBIG2** (generic, refinement, symbol dictionary, halftone, Huffman/MQ, globals), full **JPEG 2000 / JP2** (EBCOT Tier-1/Tier-2, 5/3 & 9/7 IDWT, RCT/ICT, ROI, POC, `pclr`/`cmap`/`cdef`/`sYCC`), and RC4 / AES-128 / AES-256 encryption (V1–V5, R2–R6).
+- **Color Management** (`src/color.hpp`, `src/color.cpp`):
+  - Full **ICC v2 / v4** profile engine supporting matrix-TRC (`rXYZ`/`gXYZ`/`bXYZ` + `curv`/`para` TRC), `kTRC` grayscale, `mft1`/`mft2`/`mAB` CLUT (`A2B0`/`A2B1`/`A2B2`) with XYZ/Lab PCS and `/Range` normalization, plus near-sRGB fast-path detection.
+  - Perceptual **US Web Coated (SWOP) v2** 16-corner Neugebauer CMYK-to-sRGB transform, plus CalGray, CalRGB, CIE Lab (Bradford chromatic adaptation), Separation, DeviceN, Indexed, and Pattern color spaces.
+- **4-Tier Font & System-Font Engine** (`src/font.hpp`, `src/font.cpp`, `src/font_tables.cpp`, `src/sysfont.hpp`, `src/sysfont.cpp`):
+  1. Embedded **TrueType** (`glyf` + composite + `post` 2.0 + symbolic/MacRoman/Unicode cmaps), **CFF / Type 1C** (including CID `FDArray` per-FD `FontMatrix`, `hflex`/`flex`/`hflex1`/`flex1`, and `seac`), **Type 1** (PFB/eexec + built-in `/Encoding` + `seac`), and **Type 3** fonts.
+  2. Lazy `mmap` **system font resolver** (`.ttf` and `.ttc` collections on macOS and Linux) with CJK/Serif/Sans/Mono/Symbol/Dingbats role matching and `cmap`-only Unicode fallback scanning.
+  3. Exact **Standard-14** widths (including Arial / Times New Roman / Courier New aliases), AGL/Cyrillic/Symbol/Latin-Ext-A glyph name tables, and vertical metrics (`Identity-V` / `W2`).
+  4. Synthetic diacritic composition and built-in vector fallback outlines.
+- **SSA-Compiled PostScript Type 4 Engine (AVX2 + Portable ARM64 NEON)** (`src/psfn.hpp`, `src/psfn.cpp`):
+  Stack-to-register compiler with algebraic simplification, unsigned 32-bit fused Feistel/Barrett-mod spans, Brent cycle detection for iterative loops, 4-wide `double` / 8-wide `u32` AVX2 kernels, and a portable auto-vectorized columnar backend for ARM64 NEON.
+- **Rasterization, Compositing, Shadings & AcroForm** (`src/render.cpp`, `src/raster.cpp`, `src/comp.cpp`, `src/shading.cpp`, `src/simd.hpp`):
+  - **Pure-CPU SIMD** (`src/simd.hpp`): AVX2 and ARM64 NEON kernels for Porter-Duff `source-over`, solid span compositing, PNG unfiltering, and sRGB quantization.
+  - **macOS Apple Silicon concurrency**: `ThreadPool` spawns 4 MB-stack `pthread` workers with `QOS_CLASS_USER_INTERACTIVE` and per-job P-core/E-core wake control.
+  - **Double-buffered gigapixel streaming**: parallel DEFLATE + page-aligned `madvise(MADV_DONTNEED)` + exact fractional area-weighted box filter.
+  - **Bitmask 2×2 subpixel 8×8-tile monotone clip lattice**, idempotent clip-path hash caching, compact CSR band rasterizer for >8k-edge paths, exact 4×-AA direct scanline single-segment and hairline strokers, non-conflating `MicroDashBatch`, Form/Pattern mipmap pyramids, full Transparency Groups (isolated & knockout) + Soft Masks + all 16 blend modes, Shading Types 1–7 (with reverse-order 64-bit occluded banded Type 5 mesh rendering), and **AcroForm / Annotation** appearance synthesis (widgets, multiline text, checkboxes/radios, highlights, stamps, ink).
 
 ---
 
 ## Building & Usage
 
-Supports **Linux (x86-64 / ARM64)** and **macOS (Apple Silicon ARM64)** with zero external dependencies and no package managers required (no Homebrew, no third-party libraries).
+Supports **Linux (x86-64 / ARM64)** and **macOS (Apple Silicon ARM64)** with zero external dependencies and no package managers required.
 
-### With FTLC (recommended)
+### Dual-Compiler Workflow (`Makefile`)
 
 ```bash
-# Optionally install FTLC isolated inside the project directory
+# Optional: install FTLC isolated inside the project directory
 FTLC_INSTALL=./.ftlc curl -fsSL https://ftlc.sh | bash
 
-# Optimized build (-std=c++23 -O3 -march=native / -mcpu=native -pthread)
-make
-
-# Portable build (-march=haswell / -mcpu=apple-m1)
-make portable
-
-# Diagnostics and performance warnings (-Wall -Wextra -Wperf)
+# Sub-second dev check (-Wall -Wextra -Wperf -Werror) and build via FTLC
 make check
+make dev
 
-# Generate FTLC optimization report (build/facts.json) and phase timings
-make facts
+# Optimized LTO release builds for benchmarks (recommended)
+make release-clang
+make release-gcc
 
-# Sanitizer builds (UBSan / ASan + UBSan)
-make ubsan
+# Validate portable / non-AVX2 code paths (ARM64 simulation on x86-64)
+make scalar-clang
+
+# Sanitizer builds (ASan + UBSan via Clang, or UBSan via FTLC)
 make asan
+make ubsan
 
-# Profile-Guided Optimization build (FTLC --pgo-train)
-make pgo TRAIN_CMD='{exe} path/to/sample.pdf 512 /tmp/pgo 1'
+# FTLC optimization report (build/facts.json) and phase timings
+make facts
 ```
 
-### With CMake (Clang / GCC / Apple Clang C++23)
+### With CMake directly (Clang / GCC / Apple Clang C++23)
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DORWINK_LTO=ON
 cmake --build build --parallel
 ```
 
-Build with AddressSanitizer + UndefinedBehaviorSanitizer (for `pdf-arena`'s `--asan` stability suite):
+Build with AddressSanitizer + UndefinedBehaviorSanitizer:
 
 ```bash
 cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DORWINK_SANITIZE=ON
@@ -134,11 +149,11 @@ cmake --build build-asan --parallel
 
 ```text
 orwinkpdf/
-├── CMakeLists.txt  # Portable C++23 build (macOS ARM64 / Linux x86-64, Release & ASan+UBSan)
+├── CMakeLists.txt  # Portable C++23 build (macOS ARM64 / Linux x86-64, LTO, ASan+UBSan)
 ├── LICENSE         # MIT License
-├── Makefile        # FTLC / C++23 targets: all, portable, check, facts, ubsan, asan, pgo, clean
+├── Makefile        # Dual-compiler targets: dev, check, release-clang, release-gcc, scalar-clang, asan, ubsan, facts
 ├── README.md
-└── src/            # 28 zero-dependency C++23 source/header files
+└── src/            # 33 zero-dependency C++23 source/header files
 ```
 
 ## License

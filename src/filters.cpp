@@ -3,6 +3,8 @@
 #include <cstring>
 #if defined(__SSE4_1__) || defined(__AVX2__)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 namespace orwink::filters {
@@ -767,11 +769,17 @@ void unfilter_png_row(uint8_t filter_type, uint8_t* row_cur, const uint8_t* row_
     } else if (filter_type == 2) { // Up
         if (!row_prev) return;
         size_t i = 0;
-#ifdef __AVX2__
+#if defined(__AVX2__)
         for (; i + 32 <= row_bytes; i += 32) {
             __m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row_cur + i));
             __m256i vp = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row_prev + i));
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(row_cur + i), _mm256_add_epi8(vc, vp));
+        }
+#elif defined(__aarch64__)
+        for (; i + 16 <= row_bytes; i += 16) {
+            uint8x16_t vc = vld1q_u8(row_cur + i);
+            uint8x16_t vp = vld1q_u8(row_prev + i);
+            vst1q_u8(row_cur + i, vaddq_u8(vc, vp));
         }
 #endif
         for (; i < row_bytes; ++i) {
@@ -825,6 +833,47 @@ void unfilter_png_row(uint8_t filter_type, uint8_t* row_cur, const uint8_t* row_
                 row_cur[i]     = static_cast<uint8_t>(packed);
                 row_cur[i + 1] = static_cast<uint8_t>(packed >> 8);
                 row_cur[i + 2] = static_cast<uint8_t>(packed >> 16);
+                va = vres;
+                vc = vb;
+            }
+            for (; i < row_bytes; ++i) {
+                int a = (i >= 3) ? row_cur[i - 3] : 0;
+                int b = row_prev[i];
+                int c = (i >= 3) ? row_prev[i - 3] : 0;
+                row_cur[i] = static_cast<uint8_t>(row_cur[i] + paeth_pred(a, b, c));
+            }
+            return;
+        }
+#elif defined(__aarch64__)
+        if (bpp == 3 && row_prev && row_bytes >= 6) {
+            // ARM64 NEON branchless Paeth predictor for 3-byte RGB pixels (zero abs!)
+            int16x4_t va = vdup_n_s16(0);
+            int16x4_t vc = vdup_n_s16(0);
+            const int16x4_t vff = vdup_n_s16(0xFF);
+            size_t i = 0;
+            for (; i + 4 <= row_bytes; i += 3) {
+                uint32_t raw_b, raw_cur;
+                std::memcpy(&raw_b, row_prev + i, 4);
+                std::memcpy(&raw_cur, row_cur + i, 4);
+                uint8x8_t b8 = vreinterpret_u8_u32(vdup_n_u32(raw_b));
+                uint8x8_t cur8 = vreinterpret_u8_u32(vdup_n_u32(raw_cur));
+                int16x4_t vb = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(b8)));
+                int16x4_t vcur = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(cur8)));
+
+                int16x4_t pa = vabd_s16(vb, vc);
+                int16x4_t pb = vabd_s16(va, vc);
+                int16x4_t pc = vabd_s16(vadd_s16(va, vb), vadd_s16(vc, vc));
+                int16x4_t m = vmin_s16(vmin_s16(pa, pb), pc);
+                uint16x4_t ma = vceq_s16(pa, m);
+                uint16x4_t mb = vbic_u16(vceq_s16(pb, m), ma);
+                int16x4_t pred = vbsl_s16(ma, va, vbsl_s16(mb, vb, vc));
+
+                int16x4_t vres = vand_s16(vadd_s16(vcur, pred), vff);
+                uint8x8_t packed = vqmovun_s16(vcombine_s16(vres, vres));
+                uint32_t out32 = vget_lane_u32(vreinterpret_u32_u8(packed), 0);
+                row_cur[i]     = static_cast<uint8_t>(out32);
+                row_cur[i + 1] = static_cast<uint8_t>(out32 >> 8);
+                row_cur[i + 2] = static_cast<uint8_t>(out32 >> 16);
                 va = vres;
                 vc = vb;
             }
@@ -909,15 +958,19 @@ bool apply_predictor(std::span<const uint8_t> in, std::vector<uint8_t>& out,
                     row[s * 2] = static_cast<uint8_t>(sum >> 8);
                     row[s * 2 + 1] = static_cast<uint8_t>(sum & 0xFF);
                 }
-            } else if (bpc == 4) {
+            } else if (bpc == 1 || bpc == 2 || bpc == 4) {
                 std::vector<uint8_t> comp(static_cast<size_t>(colors), 0);
+                const uint8_t mask = static_cast<uint8_t>((1u << bpc) - 1u);
+                const int ppb = 8 / bpc;
                 for (int x = 0; x < cols; ++x) {
                     for (int c = 0; c < colors; ++c) {
-                        size_t idx = static_cast<size_t>(x * colors + c);
-                        uint8_t nibble = (idx & 1) ? (row[idx >> 1] & 0x0F) : (row[idx >> 1] >> 4);
-                        comp[c] = static_cast<uint8_t>((comp[c] + nibble) & 0x0F);
-                        if (idx & 1) row[idx >> 1] = static_cast<uint8_t>((row[idx >> 1] & 0xF0) | comp[c]);
-                        else row[idx >> 1] = static_cast<uint8_t>((row[idx >> 1] & 0x0F) | (comp[c] << 4));
+                        size_t idx = static_cast<size_t>(x) * static_cast<size_t>(colors) + static_cast<size_t>(c);
+                        size_t byte_i = idx / static_cast<size_t>(ppb);
+                        if (byte_i >= row_bytes) break;
+                        int shift = 8 - bpc - static_cast<int>(idx % static_cast<size_t>(ppb)) * bpc;
+                        uint8_t val = static_cast<uint8_t>((row[byte_i] >> shift) & mask);
+                        comp[c] = static_cast<uint8_t>((comp[c] + val) & mask);
+                        row[byte_i] = static_cast<uint8_t>((row[byte_i] & ~(mask << shift)) | (comp[c] << shift));
                     }
                 }
             }

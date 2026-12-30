@@ -175,7 +175,7 @@ PremulRGBA blend_pixel(PremulRGBA dst, RGBA src, float coverage, BlendMode bm) n
 
 void composite_solid(Surface& surf, const raster::CoverageMask& cov, RGBA src,
                      BlendMode bm, const ClipState& clip, const SoftMask* smask) {
-    if (cov.empty() || clip.empty || src.a <= 0.0f) return;
+    if (cov.empty() || clip.empty || (src.a <= 0.0f && !surf.knockout)) return;
 
     int x0 = std::max(cov.x0, static_cast<int>(std::floor(clip.bbox.x0)));
     int y0 = std::max(cov.y0, static_cast<int>(std::floor(clip.bbox.y0)));
@@ -188,7 +188,7 @@ void composite_solid(Surface& surf, const raster::CoverageMask& cov, RGBA src,
     if (x0 >= x1 || y0 >= y1) return;
 
     const int cw = cov.width();
-    const bool fast_normal = (bm == BlendMode::Normal && !clip.has_mask && !smask && !surf.knockout);
+    const bool fast_normal = (bm == BlendMode::Normal && !clip.has_mask && !smask && !surf.knockout && surf.shape.empty() && surf.galpha.empty());
 
     if (fast_normal) {
         PremulRGBA ps = PremulRGBA::from_straight(src);
@@ -221,17 +221,27 @@ void composite_solid(Surface& surf, const raster::CoverageMask& cov, RGBA src,
                 if (c <= 0.0f) continue;
             }
             if (surf.knockout && !surf.init_backdrop.empty()) {
-                // Knockout: blend against group's initial backdrop, then interpolate by shape c
+                // Knockout (ISO 32000 §11.4.6): blend against group's initial backdrop, then interpolate by shape c
+                // Even if src.a == 0, shape c > 0 knocks out prior objects to reveal initial backdrop!
                 PremulRGBA b = surf.init_backdrop[idx];
-                PremulRGBA blended = blend_pixel(b, src, 1.0f, bm);
+                PremulRGBA blended = (src.a > 0.0f) ? blend_pixel(b, src, 1.0f, bm) : b;
                 float inv = 1.0f - c;
                 surf.pixels[idx].r = blended.r * c + surf.pixels[idx].r * inv;
                 surf.pixels[idx].g = blended.g * c + surf.pixels[idx].g * inv;
                 surf.pixels[idx].b = blended.b * c + surf.pixels[idx].b * inv;
                 surf.pixels[idx].a = blended.a * c + surf.pixels[idx].a * inv;
                 if (!surf.shape.empty()) surf.shape[idx] = c + surf.shape[idx] * inv;
+                if (!surf.galpha.empty()) {
+                    float sa = clamp01(src.a * c);
+                    surf.galpha[idx] = sa + surf.galpha[idx] * inv;
+                }
             } else {
                 surf.pixels[idx] = blend_pixel(surf.pixels[idx], src, c, bm);
+                if (!surf.shape.empty()) surf.shape[idx] = c + surf.shape[idx] * (1.0f - c);
+                if (!surf.galpha.empty()) {
+                    float sa = clamp01(src.a * c);
+                    surf.galpha[idx] = sa + surf.galpha[idx] * (1.0f - sa);
+                }
             }
         }
     }
@@ -273,18 +283,27 @@ void composite_paint(Surface& surf, const raster::CoverageMask& cov,
                 if (c <= 0.0f) continue;
             }
             RGBA src = paint_fn(x, y);
-            if (src.a <= 0.0f) continue;
+            if (src.a <= 0.0f && !surf.knockout) continue;
             if (surf.knockout && !surf.init_backdrop.empty()) {
                 PremulRGBA b = surf.init_backdrop[idx];
-                PremulRGBA blended = blend_pixel(b, src, 1.0f, bm);
+                PremulRGBA blended = (src.a > 0.0f) ? blend_pixel(b, src, 1.0f, bm) : b;
                 float inv = 1.0f - c;
                 surf.pixels[idx].r = blended.r * c + surf.pixels[idx].r * inv;
                 surf.pixels[idx].g = blended.g * c + surf.pixels[idx].g * inv;
                 surf.pixels[idx].b = blended.b * c + surf.pixels[idx].b * inv;
                 surf.pixels[idx].a = blended.a * c + surf.pixels[idx].a * inv;
                 if (!surf.shape.empty()) surf.shape[idx] = c + surf.shape[idx] * inv;
+                if (!surf.galpha.empty()) {
+                    float sa = clamp01(src.a * c);
+                    surf.galpha[idx] = sa + surf.galpha[idx] * inv;
+                }
             } else {
                 surf.pixels[idx] = blend_pixel(surf.pixels[idx], src, c, bm);
+                if (!surf.shape.empty()) surf.shape[idx] = c + surf.shape[idx] * (1.0f - c);
+                if (!surf.galpha.empty()) {
+                    float sa = clamp01(src.a * c);
+                    surf.galpha[idx] = sa + surf.galpha[idx] * (1.0f - sa);
+                }
             }
         }
     }
@@ -292,7 +311,7 @@ void composite_paint(Surface& surf, const raster::CoverageMask& cov,
 
 void composite_group(Surface& parent, const Surface& group, float group_alpha,
                      BlendMode bm, const ClipState& clip, const SoftMask* smask) {
-    if (clip.empty || group_alpha <= 0.0f) return;
+    if (clip.empty || (group_alpha <= 0.0f && !parent.knockout)) return;
     int x0 = std::clamp(static_cast<int>(std::floor(clip.bbox.x0)), 0, parent.width);
     int y0 = std::clamp(static_cast<int>(std::floor(clip.bbox.y0)), 0, parent.height);
     int x1 = std::clamp(static_cast<int>(std::ceil(clip.bbox.x1)), 0, parent.width);
@@ -302,43 +321,97 @@ void composite_group(Surface& parent, const Surface& group, float group_alpha,
     const float* clip_m = (clip.has_mask && clip.mask) ? clip.mask->data() : nullptr;
     const float* sm_m = (smask && smask->width == parent.width && smask->height == parent.height)
                         ? smask->alpha.data() : nullptr;
+    const bool parent_ko = (parent.knockout && !parent.init_backdrop.empty());
 
     for (int y = y0; y < y1; ++y) {
         size_t row_off = static_cast<size_t>(y) * parent.width;
         for (int x = x0; x < x1; ++x) {
             size_t idx = row_off + x;
-            float factor = group_alpha;
-            if (clip_m) factor *= clip_m[idx];
-            if (sm_m) factor *= sm_m[idx];
-            if (factor <= 0.0f) continue;
+            float mask_c = 1.0f;
+            if (clip_m) mask_c *= clip_m[idx];
+            if (sm_m) mask_c *= sm_m[idx];
+            if (mask_c <= 0.0f) continue;
 
+            float factor = group_alpha * mask_c;
             PremulRGBA gp = group.pixels[idx];
+            PremulRGBA& dst_px = parent.pixels[idx];
+            PremulRGBA eff_bg = parent_ko ? parent.init_backdrop[idx] : dst_px;
+            float gshape = !group.shape.empty() ? clamp01(group.shape[idx]) : clamp01(gp.a);
+
             if (!group.isolated && !group.init_backdrop.empty()) {
-                // Non-isolated group backdrop removal (ISO 32000 §11.4.4):
-                // We rendered the group starting from init_backdrop; if group.shape or alpha changed,
-                // extract group color relative to backdrop.
                 PremulRGBA b0 = group.init_backdrop[idx];
-                // Approximate exact group alpha ag from change over b0 when isolated=false:
-                // When we also render isolated shadow alpha, we have exact ag; here if gp == b0, skip.
-                if (gp.r == b0.r && gp.g == b0.g && gp.b == b0.b && gp.a == b0.a) continue;
-                // Extract unpremultiplied group result and blend over parent with factor
-                float ga = clamp01(gp.a);
-                if (ga <= 1e-6f) continue;
-                RGBA gs{clamp01(gp.r / ga), clamp01(gp.g / ga), clamp01(gp.b / ga), ga};
-                if (bm == BlendMode::Normal) {
-                    float inv = 1.0f - factor;
-                    parent.pixels[idx].r = gp.r * factor + parent.pixels[idx].r * inv;
-                    parent.pixels[idx].g = gp.g * factor + parent.pixels[idx].g * inv;
-                    parent.pixels[idx].b = gp.b * factor + parent.pixels[idx].b * inv;
-                    parent.pixels[idx].a = gp.a * factor + parent.pixels[idx].a * inv;
+                float ag = !group.galpha.empty() ? clamp01(group.galpha[idx]) : gshape;
+                if (gshape <= 1e-6f && ag <= 1e-6f && gp.r == b0.r && gp.g == b0.g && gp.b == b0.b && gp.a == b0.a) continue;
+                // ISO 32000-1 §11.4.4 Non-Isolated group backdrop removal:
+                // C_g = C_n + (C_n - C_0) * (a_0 / a_g - a_0)
+                PremulRGBA res;
+                if (bm == BlendMode::Normal && !parent_ko) {
+                    float f = factor;
+                    float inv = 1.0f - f;
+                    res = {
+                        gp.r * f + eff_bg.r * inv,
+                        gp.g * f + eff_bg.g * inv,
+                        gp.b * f + eff_bg.b * inv,
+                        gp.a * f + eff_bg.a * inv
+                    };
+                } else if (ag <= 1e-6f) {
+                    res = eff_bg;
                 } else {
-                    parent.pixels[idx] = blend_pixel(parent.pixels[idx], gs, factor, bm);
+                    float an = clamp01(gp.a);
+                    float a0 = clamp01(b0.a);
+                    float cnr = (an > 1e-6f) ? gp.r / an : 0.0f;
+                    float cng = (an > 1e-6f) ? gp.g / an : 0.0f;
+                    float cnb = (an > 1e-6f) ? gp.b / an : 0.0f;
+                    float c0r = (a0 > 1e-6f) ? b0.r / a0 : 0.0f;
+                    float c0g = (a0 > 1e-6f) ? b0.g / a0 : 0.0f;
+                    float c0b = (a0 > 1e-6f) ? b0.b / a0 : 0.0f;
+                    float k = a0 * (1.0f / ag - 1.0f);
+                    RGBA cg{
+                        clamp01(cnr + (cnr - c0r) * k),
+                        clamp01(cng + (cng - c0g) * k),
+                        clamp01(cnb + (cnb - c0b) * k),
+                        ag
+                    };
+                    res = blend_pixel(eff_bg, cg, factor, bm);
+                }
+                float eff_ga = clamp01(ag * factor);
+                if (parent_ko) {
+                    float c = clamp01(gshape * mask_c);
+                    float inv = 1.0f - c;
+                    dst_px.r = res.r * c + dst_px.r * inv;
+                    dst_px.g = res.g * c + dst_px.g * inv;
+                    dst_px.b = res.b * c + dst_px.b * inv;
+                    dst_px.a = res.a * c + dst_px.a * inv;
+                    if (!parent.shape.empty()) parent.shape[idx] = c + parent.shape[idx] * inv;
+                    if (!parent.galpha.empty()) parent.galpha[idx] = eff_ga + parent.galpha[idx] * inv;
+                } else {
+                    dst_px = res;
+                    if (!parent.shape.empty()) parent.shape[idx] = clamp01(gshape * mask_c) + parent.shape[idx] * (1.0f - clamp01(gshape * mask_c));
+                    if (!parent.galpha.empty()) parent.galpha[idx] = eff_ga + parent.galpha[idx] * (1.0f - eff_ga);
                 }
             } else {
                 float ga = clamp01(gp.a);
-                if (ga <= 1e-6f) continue;
-                RGBA gs{clamp01(gp.r / ga), clamp01(gp.g / ga), clamp01(gp.b / ga), ga};
-                parent.pixels[idx] = blend_pixel(parent.pixels[idx], gs, factor, bm);
+                if (ga <= 1e-6f && !parent_ko) continue;
+                PremulRGBA res = eff_bg;
+                if (ga > 1e-6f && factor > 0.0f) {
+                    RGBA gs{clamp01(gp.r / ga), clamp01(gp.g / ga), clamp01(gp.b / ga), ga};
+                    res = blend_pixel(eff_bg, gs, factor, bm);
+                }
+                float eff_ga = clamp01(ga * factor);
+                if (parent_ko) {
+                    float c = clamp01(gshape * mask_c);
+                    float inv = 1.0f - c;
+                    dst_px.r = res.r * c + dst_px.r * inv;
+                    dst_px.g = res.g * c + dst_px.g * inv;
+                    dst_px.b = res.b * c + dst_px.b * inv;
+                    dst_px.a = res.a * c + dst_px.a * inv;
+                    if (!parent.shape.empty()) parent.shape[idx] = c + parent.shape[idx] * inv;
+                    if (!parent.galpha.empty()) parent.galpha[idx] = eff_ga + parent.galpha[idx] * inv;
+                } else {
+                    dst_px = res;
+                    if (!parent.shape.empty()) parent.shape[idx] = clamp01(gshape * mask_c) + parent.shape[idx] * (1.0f - clamp01(gshape * mask_c));
+                    if (!parent.galpha.empty()) parent.galpha[idx] = eff_ga + parent.galpha[idx] * (1.0f - eff_ga);
+                }
             }
         }
     }

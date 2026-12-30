@@ -181,6 +181,7 @@ public:
     const crypt::SecurityHandler& security() const noexcept { return sec_; }
     bool is_encrypted() const noexcept { return sec_.encrypted; }
     std::span<const uint8_t> file_bytes() const noexcept { return file_.span(); }
+    void release_file_pages(size_t begin, size_t end) const noexcept { file_.release_pages(begin, end); }
 
     // Helper: parse a Rect [x0 y0 x1 y1] from a resolved array
     bool parse_rect(const PdfObj& arr_obj, Rect& out);
@@ -199,7 +200,7 @@ private:
 
     bool load_xrefs(std::string& err);
     bool parse_xref_at(size_t offset, PdfObj& first_trailer, std::unordered_set<size_t>& visited);
-    bool parse_xref_table(size_t& pos, PdfObj& out_trailer);
+    bool parse_xref_table(size_t& pos, PdfObj& out_trailer, std::vector<int>* deferred_free = nullptr);
     bool parse_xref_stream(size_t offset, PdfObj& out_trailer);
     void repair_scan_xrefs();
     bool setup_encryption();

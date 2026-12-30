@@ -33,6 +33,8 @@ struct Font {
     Kind kind = Kind::Standard14;
     std::string base_font;
     bool vertical = false; // WMode == 1 (Identity-V, etc.)
+    bool is_symbolic = false;
+    bool has_pdf_encoding = false;
 
     // Type 3 specific
     Mat font_matrix{0.001, 0, 0, 0.001, 0, 0};
@@ -54,6 +56,7 @@ struct Font {
 
     // CMap / ToUnicode / CIDToGIDMap
     bool identity_cmap = false;
+    bool utf16_cmap = false;
     bool two_byte_codes = false;
     std::unordered_map<uint32_t, uint32_t> cmap_to_cid;
     std::unordered_map<uint32_t, uint32_t> tounicode;
@@ -72,7 +75,8 @@ struct Font {
     int tt_num_glyphs = 0;
     int tt_num_hmetrics = 0;
     std::unordered_map<uint32_t, uint16_t> tt_unicode_to_gid;
-    std::unordered_map<uint16_t, uint16_t> tt_sym_to_gid; // platform 1/0 or 3/0
+    std::unordered_map<uint16_t, uint16_t> tt_sym_to_gid; // platform 3/0
+    std::unordered_map<uint16_t, uint16_t> tt_mac_to_gid; // platform 1/0
     std::unordered_map<std::string, uint16_t> tt_name_to_gid;
 
     // Embedded CFF binary
@@ -88,8 +92,9 @@ struct Font {
         double nominal_width_x = 0.0;
         std::unordered_map<std::string, uint16_t> name_to_gid;
         std::unordered_map<uint16_t, uint16_t> cid_to_gid;
-        // Per-FD subrs for CID-keyed CFF
+        // Per-FD subrs & FontMatrix for CID-keyed CFF
         struct FdSub {
+            Mat font_matrix{1.0, 0.0, 0.0, 1.0, 0.0, 0.0};
             std::vector<std::pair<size_t, size_t>> lsubrs;
             double default_width_x = 0.0;
             double nominal_width_x = 0.0;
@@ -108,10 +113,11 @@ struct Font {
         std::string encoding[256];
     } t1;
 
-    // Decode a PDF text string into sequence of (code, cid) pairs
+    // Decode a PDF text string into sequence of (code, cid, byte_len) tuples
     struct DecodedChar {
         uint32_t code = 0;
         uint32_t cid = 0;
+        uint8_t byte_len = 1;
     };
     std::vector<DecodedChar> decode_string(std::string_view s) const;
 

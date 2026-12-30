@@ -28,7 +28,7 @@ struct CcittParams {
 };
 
 // Baseline, Extended Sequential, and Progressive JPEG (Gray, YCbCr, RGB, CMYK, YCCK)
-DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform = -1);
+DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform = -1, bool dc_only = false);
 
 // CCITT Group 3 (1D/2D) and Group 4 (optional out_consumed returns bytes read from input)
 bool decode_ccitt(std::span<const uint8_t> input, const CcittParams& params,

@@ -1,4 +1,5 @@
 #include "codecs.hpp"
+#include "base.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -29,18 +30,27 @@ struct JpegHuff {
 
     void build() {
         std::memset(fast, 0, sizeof(fast));
+        valid = false;
         int code = 0;
         int k = 0;
         for (int len = 1; len <= 16; ++len) {
             if (bits[len] > 0) {
                 valoffset[len] = k - code;
+                const int max_for_len = 1 << len;
                 for (int j = 0; j < bits[len]; ++j) {
+                    if (k >= 256 || code >= max_for_len) {
+                        std::memset(fast, 0, sizeof(fast));
+                        valid = false;
+                        return;
+                    }
                     uint8_t sym = huffval[k];
                     if (len <= 8) {
                         int fill = 1 << (8 - len);
                         int base = code << (8 - len);
-                        for (int f = 0; f < fill; ++f) {
-                            fast[base + f] = static_cast<uint16_t>((len << 8) | sym);
+                        if (base >= 0 && base + fill <= 256) {
+                            for (int f = 0; f < fill; ++f) {
+                                fast[base + f] = static_cast<uint16_t>((len << 8) | sym);
+                            }
                         }
                     }
                     ++code;
@@ -181,7 +191,7 @@ inline uint8_t clamp_u8(int v) noexcept {
 
 } // namespace
 
-DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform) {
+DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform, bool dc_only) {
     DecodedImage img;
     if (input.size() < 4) return img;
 
@@ -316,8 +326,11 @@ DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform
                 uint8_t td_ta = input[seg_start + 2 + i * 2];
                 for (size_t k = 0; k < comps.size(); ++k) {
                     if (comps[k].id == cid) {
-                        comps[k].dc_id = (td_ta >> 4) & 0xF;
-                        comps[k].ac_id = td_ta & 0xF;
+                        int td = (td_ta >> 4) & 0xF;
+                        int ta = td_ta & 0xF;
+                        if (td >= 4 || ta >= 4) return img;
+                        comps[k].dc_id = td;
+                        comps[k].ac_id = ta;
                         scan_comps.push_back(static_cast<int>(k));
                         break;
                     }
@@ -328,6 +341,21 @@ DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform
             int se = input[sp + 1];
             int ah = (input[sp + 2] >> 4) & 0xF;
             int al = input[sp + 2] & 0xF;
+
+            // When dc_only is requested on a progressive JPEG, AC scans (ss > 0) do not affect DC!
+            if (dc_only && progressive && ss > 0) {
+                size_t scan_p = pos;
+                while (scan_p + 1 < input.size()) {
+                    if (input[scan_p] == 0xFF && input[scan_p + 1] != 0x00 &&
+                        !(input[scan_p + 1] >= 0xD0 && input[scan_p + 1] <= 0xD7) &&
+                        input[scan_p + 1] != 0xFF) {
+                        break;
+                    }
+                    ++scan_p;
+                }
+                pos = scan_p;
+                continue;
+            }
 
             JpegBitReader br{input.data(), input.size(), pos};
             for (auto& c : comps) c.dc_pred = 0;
@@ -496,28 +524,55 @@ DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform
 
     if (comps.empty() || width <= 0 || height <= 0) return img;
 
-    // IDCT all blocks for each component
+    const bool use_dc = (dc_only && width >= 16 && height >= 16);
+    const int out_w = use_dc ? std::max(1, (width + 7) / 8) : width;
+    const int out_h = use_dc ? std::max(1, (height + 7) / 8) : height;
+
+    // IDCT all blocks for each component (parallelized for large images, or 1/8 DC-only fast path!)
     for (auto& c : comps) {
-        int pw = c.blocks_w * 8;
-        int ph = c.blocks_h * 8;
-        c.pixels.resize(static_cast<size_t>(pw) * ph);
-        for (int by = 0; by < c.blocks_h; ++by) {
-            for (int bx = 0; bx < c.blocks_w; ++bx) {
-                uint8_t blk[64];
-                idct_8x8(c.coeffs.data() + (static_cast<size_t>(by) * c.blocks_w + bx) * 64, qtabs[c.qid], blk);
-                for (int r = 0; r < 8; ++r) {
-                    std::memcpy(c.pixels.data() + static_cast<size_t>(by * 8 + r) * pw + bx * 8, blk + r * 8, 8);
+        if (use_dc) {
+            c.pixels.resize(static_cast<size_t>(c.blocks_w) * c.blocks_h);
+            const float scale = static_cast<float>(qtabs[c.qid][0]) * 0.125f;
+            auto do_dc_row = [&](size_t by) {
+                const int32_t* row_c = c.coeffs.data() + by * static_cast<size_t>(c.blocks_w) * 64;
+                uint8_t* dst = c.pixels.data() + by * static_cast<size_t>(c.blocks_w);
+                for (int bx = 0; bx < c.blocks_w; ++bx) {
+                    int val = static_cast<int>(std::floor(static_cast<float>(row_c[bx * 64]) * scale + 128.5f));
+                    dst[bx] = clamp_u8(val);
                 }
+            };
+            if (static_cast<size_t>(c.blocks_w) * c.blocks_h >= 4096) {
+                ThreadPool::global().parallel_for(static_cast<size_t>(c.blocks_h), do_dc_row);
+            } else {
+                for (int by = 0; by < c.blocks_h; ++by) do_dc_row(static_cast<size_t>(by));
+            }
+        } else {
+            int pw = c.blocks_w * 8;
+            int ph = c.blocks_h * 8;
+            c.pixels.resize(static_cast<size_t>(pw) * ph);
+            auto do_idct_row = [&](size_t by) {
+                for (int bx = 0; bx < c.blocks_w; ++bx) {
+                    uint8_t blk[64];
+                    idct_8x8(c.coeffs.data() + (by * static_cast<size_t>(c.blocks_w) + bx) * 64, qtabs[c.qid], blk);
+                    for (int r = 0; r < 8; ++r) {
+                        std::memcpy(c.pixels.data() + static_cast<size_t>(by * 8 + r) * pw + bx * 8, blk + r * 8, 8);
+                    }
+                }
+            };
+            if (static_cast<size_t>(c.blocks_w) * c.blocks_h >= 512) {
+                ThreadPool::global().parallel_for(static_cast<size_t>(c.blocks_h), do_idct_row);
+            } else {
+                for (int by = 0; by < c.blocks_h; ++by) do_idct_row(static_cast<size_t>(by));
             }
         }
     }
 
     int ncomp = static_cast<int>(comps.size());
-    img.width = width;
-    img.height = height;
+    img.width = out_w;
+    img.height = out_h;
     img.components = ncomp;
     img.bpc = 8;
-    img.data.resize(static_cast<size_t>(width) * height * ncomp);
+    img.data.resize(static_cast<size_t>(out_w) * out_h * ncomp);
 
     // Determine color transform:
     // For 3 components: YCbCr unless Adobe APP14 transform == 0 or PDF ColorTransform == 0 or component IDs are 'R','G','B'
@@ -539,14 +594,17 @@ DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform
     }
 
     auto sample_comp = [&](const Comp& c, int x, int y) -> uint8_t {
-        int sx = (x * c.h) / max_h;
-        int sy = (y * c.v) / max_v;
-        return c.pixels[static_cast<size_t>(sy) * (c.blocks_w * 8) + sx];
+        int cw = use_dc ? c.blocks_w : (c.blocks_w * 8);
+        int ch = use_dc ? c.blocks_h : (c.blocks_h * 8);
+        int sx = std::min((x * c.h) / max_h, cw - 1);
+        int sy = std::min((y * c.v) / max_v, ch - 1);
+        return c.pixels[static_cast<size_t>(sy) * cw + sx];
     };
 
-    for (int y = 0; y < height; ++y) {
-        uint8_t* dst = img.data.data() + static_cast<size_t>(y) * width * ncomp;
-        for (int x = 0; x < width; ++x) {
+    auto conv_row = [&](size_t yi) {
+        int y = static_cast<int>(yi);
+        uint8_t* dst = img.data.data() + yi * static_cast<size_t>(out_w) * ncomp;
+        for (int x = 0; x < out_w; ++x) {
             if (ncomp == 1) {
                 dst[x] = sample_comp(comps[0], x, y);
             } else if (ncomp == 3) {
@@ -593,6 +651,11 @@ DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform
                 }
             }
         }
+    };
+    if (static_cast<size_t>(out_w) * out_h >= 65536) {
+        ThreadPool::global().parallel_for(static_cast<size_t>(out_h), conv_row);
+    } else {
+        for (int y = 0; y < out_h; ++y) conv_row(static_cast<size_t>(y));
     }
 
     img.ok = true;
