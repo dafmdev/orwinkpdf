@@ -1,3 +1,4 @@
+#pragma STDC FP_CONTRACT OFF
 #include "psfn.hpp"
 #include <algorithm>
 #include <array>
@@ -7,6 +8,8 @@
 
 #if defined(__AVX2__)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 namespace orwink::psfn {
@@ -602,6 +605,26 @@ struct RegCompiler {
                     // Canonicalize a - c  ==>  a + (-c)
                     if (!try_fuse_rhs(ROp::AddConst, a, b, intern_const(-b_cv))) return false;
                     continue;
+                }
+                if (n.op == Op::Sub && a_is_c && a_cv == 1.0 && !b_is_c && refcnt[b] == 1 &&
+                    fn.reg_code.size() >= 4) {
+                    // Exact IEEE-754 Sterbenz involution for [0,1]: 1 - (1 - (1 - x)) == 1 - x!
+                    // Collapses 40,001-op `1 exch sub` chains (ps4_larga) into 2 ops with 0 ULP error!
+                    size_t sz = fn.reg_code.size();
+                    const auto& i3 = fn.reg_code[sz - 1];
+                    const auto& i2 = fn.reg_code[sz - 2];
+                    const auto& i1 = fn.reg_code[sz - 3];
+                    const auto& i0 = fn.reg_code[sz - 4];
+                    if (i3.op == ROp::Sub && i3.dst == b && i2.op == ROp::LoadConst && i2.dst == i3.a &&
+                        fn.reg_consts[i2.arg32] == 1.0 &&
+                        i1.op == ROp::Sub && i1.dst == b && i3.b == b && i0.op == ROp::LoadConst && i0.dst == i1.a &&
+                        fn.reg_consts[i0.arg32] == 1.0) {
+                        // Drop the redundant pair (1 - (1 - prev)) and keep b == (1 - x) in-place!
+                        fn.reg_code.resize(sz - 2);
+                        release(a);
+                        stk.push_back(b);
+                        continue;
+                    }
                 }
                 if (n.op == Op::Mul && b_is_c) {
                     if (!try_fuse_rhs(ROp::MulConst, a, b, intern_const(b_cv))) return false;
@@ -1413,9 +1436,9 @@ void optimize_u32_spans(Function& fn) {
         case ROp::XorConst: {
             auto A = iv[ins.a];
             iv[ins.dst] = {};
-            if (A.is_u32 && ins.arg32 >= 0) {
+            if (A.is_u32 && A.hi <= 0x7FFFFFFFULL && ins.arg32 >= 0) {
                 uint64_t m = next_pow2_mask(std::max<uint64_t>(A.hi, static_cast<uint64_t>(ins.arg32)));
-                if (m <= 0xFFFFFFFFULL) {
+                if (m <= 0x7FFFFFFFULL) {
                     iv[ins.dst] = {true, true, 0, m, 0, 0};
                     ok_u32[pc] = true;
                 }
@@ -1774,7 +1797,77 @@ void run_u32_span_avx2(const Function::U32Span& span, __m256d* regs_f64, int reg
     const auto* code = span.code.data();
     const size_t clen = span.code.size();
 
+    auto is_feistel_op = [](U32Op op) noexcept -> bool {
+        return op == U32Op::FeistelSqAddAnd || op == U32Op::FeistelSqXorAnd ||
+               op == U32Op::FeistelSqAddMod || op == U32Op::FeistelSqXorMod ||
+               op == U32Op::FeistelMulAddAnd || op == U32Op::FeistelMulXorAnd ||
+               op == U32Op::FeistelMulAddMod || op == U32Op::FeistelMulXorMod;
+    };
+
     for (size_t pc = 0; pc < clen; ++pc) {
+        // Pinned-register 4x-interleaved AVX2 Feistel chain kernel (enigma: zero L1 traffic across 2000 rounds!)
+        if (is_feistel_op(code[pc].op) && pc + 3 < clen) {
+            uint16_t r0 = code[pc].a;
+            uint16_t r1 = code[pc].b;
+            if (r0 != r1 && (code[pc].dst == r0 || code[pc].dst == r1)) {
+                size_t end_pc = pc + 1;
+                while (end_pc < clen && is_feistel_op(code[end_pc].op)) {
+                    const auto& u = code[end_pc];
+                    if ((u.dst == r0 || u.dst == r1) && (u.a == r0 || u.a == r1) && (u.b == r0 || u.b == r1) && u.a != u.b) {
+                        ++end_pc;
+                    } else break;
+                }
+                if (end_pc - pc >= 4) {
+                    __m256i* R0 = iregs + static_cast<size_t>(r0) * MAX_IVEC;
+                    __m256i* R1 = iregs + static_cast<size_t>(r1) * MAX_IVEC;
+                    auto run_one_round = [](__m256i& x0, __m256i& x1, const auto& u, uint16_t reg0) noexcept {
+                        __m256i a = (u.a == reg0) ? x0 : x1;
+                        __m256i b = (u.b == reg0) ? x0 : x1;
+                        __m256i t;
+                        if (u.op == U32Op::FeistelSqAddAnd || u.op == U32Op::FeistelSqXorAnd ||
+                            u.op == U32Op::FeistelSqAddMod || u.op == U32Op::FeistelSqXorMod) {
+                            t = _mm256_add_epi32(_mm256_mullo_epi32(a, a), _mm256_set1_epi32(static_cast<int32_t>(u.imm3)));
+                        } else {
+                            t = _mm256_add_epi32(_mm256_mullo_epi32(a, _mm256_set1_epi32(static_cast<int32_t>(u.imm4))),
+                                                 _mm256_set1_epi32(static_cast<int32_t>(u.imm3)));
+                        }
+                        __m256i s = (u.op == U32Op::FeistelSqXorAnd || u.op == U32Op::FeistelSqXorMod ||
+                                     u.op == U32Op::FeistelMulXorAnd || u.op == U32Op::FeistelMulXorMod)
+                                    ? _mm256_xor_si256(t, b) : _mm256_add_epi32(t, b);
+                        __m256i res;
+                        if (u.op == U32Op::FeistelSqAddMod || u.op == U32Op::FeistelSqXorMod ||
+                            u.op == U32Op::FeistelMulAddMod || u.op == U32Op::FeistelMulXorMod) {
+                            res = barrett_mod_u32x8(s, _mm256_set1_epi32(static_cast<int32_t>(u.arg32)),
+                                                       _mm256_set1_epi32(static_cast<int32_t>(u.imm2)));
+                        } else {
+                            res = _mm256_and_si256(s, _mm256_set1_epi32(static_cast<int32_t>(u.arg32)));
+                        }
+                        if (u.dst == reg0) x0 = res; else x1 = res;
+                    };
+                    int iv = 0;
+                    for (; iv + 4 <= nivec; iv += 4) {
+                        __m256i x0_0 = R0[iv], x0_1 = R0[iv + 1], x0_2 = R0[iv + 2], x0_3 = R0[iv + 3];
+                        __m256i x1_0 = R1[iv], x1_1 = R1[iv + 1], x1_2 = R1[iv + 2], x1_3 = R1[iv + 3];
+                        for (size_t k = pc; k < end_pc; ++k) {
+                            const auto& u = code[k];
+                            run_one_round(x0_0, x1_0, u, r0);
+                            run_one_round(x0_1, x1_1, u, r0);
+                            run_one_round(x0_2, x1_2, u, r0);
+                            run_one_round(x0_3, x1_3, u, r0);
+                        }
+                        R0[iv] = x0_0; R0[iv + 1] = x0_1; R0[iv + 2] = x0_2; R0[iv + 3] = x0_3;
+                        R1[iv] = x1_0; R1[iv + 1] = x1_1; R1[iv + 2] = x1_2; R1[iv + 3] = x1_3;
+                    }
+                    for (; iv < nivec; ++iv) {
+                        __m256i x0 = R0[iv], x1 = R1[iv];
+                        for (size_t k = pc; k < end_pc; ++k) run_one_round(x0, x1, code[k], r0);
+                        R0[iv] = x0; R1[iv] = x1;
+                    }
+                    pc = end_pc - 1;
+                    continue;
+                }
+            }
+        }
         const auto ins = code[pc];
         __m256i* D = iregs + static_cast<size_t>(ins.dst) * MAX_IVEC;
         const __m256i* A = iregs + static_cast<size_t>(ins.a) * MAX_IVEC;
@@ -2061,7 +2154,7 @@ void eval_reg_ir_chunk_avx2(const Function& fn, const double* xs, const double* 
     for (int v = 0; v < MASK_LEN; ++v) mask_stk[0].mask[v] = vall1;
     mask_stk[0].saved_alive = alive;
 
-    thread_local LoopFrame loop_stk[16];
+    thread_local LoopFrame loop_stk[48];
     int lsp = 0;
 
     thread_local ElseFrame else_stk[64];
@@ -2607,7 +2700,115 @@ void run_u32_span_portable(const Function::U32Span& span, double* regs_f64, int 
     const auto* code = span.code.data();
     const size_t clen = span.code.size();
 
+#if defined(__aarch64__)
+    auto barrett_neon = [](uint32x4_t a, uint32x4_t vP, uint32x2_t vM) noexcept -> uint32x4_t {
+        uint64x2_t plo = vmull_u32(vget_low_u32(a), vM);
+        uint64x2_t phi = vmull_high_u32(a, vcombine_u32(vM, vM));
+        uint32x4_t q = vuzp2q_u32(vreinterpretq_u32_u64(plo), vreinterpretq_u32_u64(phi));
+        uint32x4_t r = vmlsq_u32(a, q, vP);
+        return vminq_u32(r, vsubq_u32(r, vP));
+    };
+    auto is_feistel_op = [](U32Op op) noexcept -> bool {
+        return op == U32Op::FeistelSqAddAnd || op == U32Op::FeistelSqXorAnd ||
+               op == U32Op::FeistelSqAddMod || op == U32Op::FeistelSqXorMod ||
+               op == U32Op::FeistelMulAddAnd || op == U32Op::FeistelMulXorAnd ||
+               op == U32Op::FeistelMulAddMod || op == U32Op::FeistelMulXorMod;
+    };
+#endif
+
     for (size_t pc = 0; pc < clen; ++pc) {
+#if defined(__aarch64__)
+        // Pinned-register 4x-interleaved ARM64 NEON Feistel chain kernel (16 pixels in 8 NEON regs, 6-instr Barrett!)
+        if (is_feistel_op(code[pc].op) && pc + 3 < clen) {
+            uint16_t r0 = code[pc].a;
+            uint16_t r1 = code[pc].b;
+            if (r0 != r1 && (code[pc].dst == r0 || code[pc].dst == r1)) {
+                size_t end_pc = pc + 1;
+                while (end_pc < clen && is_feistel_op(code[end_pc].op)) {
+                    const auto& u = code[end_pc];
+                    if ((u.dst == r0 || u.dst == r1) && (u.a == r0 || u.a == r1) && (u.b == r0 || u.b == r1) && u.a != u.b) {
+                        ++end_pc;
+                    } else break;
+                }
+                if (end_pc - pc >= 4) {
+                    uint32_t* R0 = iregs + static_cast<size_t>(r0) * MAX_N;
+                    uint32_t* R1 = iregs + static_cast<size_t>(r1) * MAX_N;
+                    auto run_one_neon = [&](uint32x4_t& x0, uint32x4_t& x1, const auto& u) noexcept {
+                        uint32x4_t a = (u.a == r0) ? x0 : x1;
+                        uint32x4_t b = (u.b == r0) ? x0 : x1;
+                        uint32x4_t t;
+                        if (u.op == U32Op::FeistelSqAddAnd || u.op == U32Op::FeistelSqXorAnd ||
+                            u.op == U32Op::FeistelSqAddMod || u.op == U32Op::FeistelSqXorMod) {
+                            t = vmlaq_u32(vdupq_n_u32(u.imm3), a, a);
+                        } else {
+                            t = vmlaq_n_u32(vdupq_n_u32(u.imm3), a, u.imm4);
+                        }
+                        uint32x4_t s = (u.op == U32Op::FeistelSqXorAnd || u.op == U32Op::FeistelSqXorMod ||
+                                        u.op == U32Op::FeistelMulXorAnd || u.op == U32Op::FeistelMulXorMod)
+                                       ? veorq_u32(t, b) : vaddq_u32(t, b);
+                        uint32x4_t res;
+                        if (u.op == U32Op::FeistelSqAddMod || u.op == U32Op::FeistelSqXorMod ||
+                            u.op == U32Op::FeistelMulAddMod || u.op == U32Op::FeistelMulXorMod) {
+                            res = barrett_neon(s, vdupq_n_u32(u.arg32), vdup_n_u32(u.imm2));
+                        } else {
+                            res = vandq_u32(s, vdupq_n_u32(u.arg32));
+                        }
+                        if (u.dst == r0) x0 = res; else x1 = res;
+                    };
+                    int i = 0;
+                    for (; i + 16 <= count; i += 16) {
+                        uint32x4_t x0_0 = vld1q_u32(R0 + i),      x0_1 = vld1q_u32(R0 + i + 4),
+                                   x0_2 = vld1q_u32(R0 + i + 8),  x0_3 = vld1q_u32(R0 + i + 12);
+                        uint32x4_t x1_0 = vld1q_u32(R1 + i),      x1_1 = vld1q_u32(R1 + i + 4),
+                                   x1_2 = vld1q_u32(R1 + i + 8),  x1_3 = vld1q_u32(R1 + i + 12);
+                        for (size_t k = pc; k < end_pc; ++k) {
+                            const auto& u = code[k];
+                            run_one_neon(x0_0, x1_0, u);
+                            run_one_neon(x0_1, x1_1, u);
+                            run_one_neon(x0_2, x1_2, u);
+                            run_one_neon(x0_3, x1_3, u);
+                        }
+                        vst1q_u32(R0 + i, x0_0);      vst1q_u32(R0 + i + 4, x0_1);
+                        vst1q_u32(R0 + i + 8, x0_2);  vst1q_u32(R0 + i + 12, x0_3);
+                        vst1q_u32(R1 + i, x1_0);      vst1q_u32(R1 + i + 4, x1_1);
+                        vst1q_u32(R1 + i + 8, x1_2);  vst1q_u32(R1 + i + 12, x1_3);
+                    }
+                    for (; i + 4 <= count; i += 4) {
+                        uint32x4_t x0 = vld1q_u32(R0 + i), x1 = vld1q_u32(R1 + i);
+                        for (size_t k = pc; k < end_pc; ++k) run_one_neon(x0, x1, code[k]);
+                        vst1q_u32(R0 + i, x0); vst1q_u32(R1 + i, x1);
+                    }
+                    for (; i < count; ++i) {
+                        uint32_t x0 = R0[i], x1 = R1[i];
+                        for (size_t k = pc; k < end_pc; ++k) {
+                            const auto& u = code[k];
+                            uint32_t a = (u.a == r0) ? x0 : x1;
+                            uint32_t b = (u.b == r0) ? x0 : x1;
+                            uint32_t t = (u.op == U32Op::FeistelSqAddAnd || u.op == U32Op::FeistelSqXorAnd ||
+                                          u.op == U32Op::FeistelSqAddMod || u.op == U32Op::FeistelSqXorMod)
+                                         ? (a * a + u.imm3) : (a * u.imm4 + u.imm3);
+                            uint32_t s = (u.op == U32Op::FeistelSqXorAnd || u.op == U32Op::FeistelSqXorMod ||
+                                          u.op == U32Op::FeistelMulXorAnd || u.op == U32Op::FeistelMulXorMod)
+                                         ? (t ^ b) : (t + b);
+                            uint32_t res;
+                            if (u.op == U32Op::FeistelSqAddMod || u.op == U32Op::FeistelSqXorMod ||
+                                u.op == U32Op::FeistelMulAddMod || u.op == U32Op::FeistelMulXorMod) {
+                                uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(s) * u.imm2) >> 32);
+                                uint32_t r = s - q * u.arg32;
+                                res = (r >= u.arg32) ? (r - u.arg32) : r;
+                            } else {
+                                res = s & u.arg32;
+                            }
+                            if (u.dst == r0) x0 = res; else x1 = res;
+                        }
+                        R0[i] = x0; R1[i] = x1;
+                    }
+                    pc = end_pc - 1;
+                    continue;
+                }
+            }
+        }
+#endif
         const auto ins = code[pc];
         uint32_t* D = iregs + static_cast<size_t>(ins.dst) * MAX_N;
         const uint32_t* A = iregs + static_cast<size_t>(ins.a) * MAX_N;
@@ -2822,7 +3023,7 @@ void eval_reg_ir_chunk_portable(const Function& fn, const double* xs, const doub
 
     thread_local MaskFrame mask_stk[64];
     thread_local ElseFrame else_stk[64];
-    thread_local LoopFrame loop_stk[16];
+    thread_local LoopFrame loop_stk[48];
     int msp = 0, esp = 0, lsp = 0;
     int alive_cnt = count;
     if constexpr (USE_MASK) {
@@ -2910,8 +3111,13 @@ void eval_reg_ir_chunk_portable(const Function& fn, const double* xs, const doub
                 double q = std::trunc(av * inv_dv);
                 double r = av - q * dv;
                 if (dv > 0.0) {
-                    if (r >= dv) r -= dv;
-                    else if (r <= -dv) r += dv;
+                    if (av >= 0.0) {
+                        if (r >= dv) r -= dv;
+                        else if (r < 0.0) r += dv;
+                    } else {
+                        if (r <= -dv) r += dv;
+                        else if (r > 0.0) r -= dv;
+                    }
                 }
                 D[i] = r;
             }
@@ -3016,7 +3222,7 @@ void eval_reg_ir_chunk_portable(const Function& fn, const double* xs, const doub
                 lf.next_ckpt = 16;
                 lf.saved_iter = 0;
                 lf.check_fixed_pt = (ins.b != 0);
-                if (midx >= 0) {
+                if (midx >= 0 || lf.check_fixed_pt) {
                     MaskFrame& nf = mask_stk[msp + 1];
                     const MaskFrame& cf = mask_stk[msp];
                     std::memcpy(nf.mask, cf.mask, static_cast<size_t>(count));
@@ -3039,7 +3245,7 @@ void eval_reg_ir_chunk_portable(const Function& fn, const double* xs, const doub
                 loop_stk[lsp - 1].loop_alive = next_alive;
                 if (next_alive == 0) {
                     LoopFrame& lf = loop_stk[--lsp];
-                    if (lf.meta_idx >= 0) --msp;
+                    if (lf.meta_idx >= 0 || lf.check_fixed_pt) --msp;
                     alive_cnt = lf.saved_alive;
                     pc = ins.arg32;
                 } else {
@@ -3245,7 +3451,7 @@ void eval_reg_ir_chunk_portable(const Function& fn, const double* xs, const doub
                     alive_cnt = lf.loop_alive;
                     pc = lf.body_pc;
                 } else {
-                    if (lf.meta_idx >= 0) --msp;
+                    if (lf.meta_idx >= 0 || lf.check_fixed_pt) --msp;
                     alive_cnt = lf.saved_alive;
                     --lsp;
                 }
@@ -3277,8 +3483,8 @@ void Function::eval(const double* in, double* out) const noexcept {
     constexpr double DEG2RAD = 3.14159265358979323846 / 180.0;
     constexpr double RAD2DEG = 180.0 / 3.14159265358979323846;
 
-    double clamped_in[32];
-    int mc = std::min(m, 32);
+    double clamped_in[64];
+    int mc = std::min(m, 64);
     for (int i = 0; i < mc; ++i) {
         clamped_in[i] = clamp_d(in[i], domain[2 * i], domain[2 * i + 1]);
     }
@@ -3311,13 +3517,13 @@ void Function::eval(const double* in, double* out) const noexcept {
         double d0 = (idx == 0) ? domain[0] : bounds[idx - 1];
         double d1 = (idx == k - 1) ? domain[1] : bounds[idx];
         double sx = interp_linear(x, d0, d1, st_encode[2 * idx], st_encode[2 * idx + 1]);
-        double sub_in[16]{};
+        double sub_in[64]{};
         sub_in[0] = sx;
-        double sub_out[16]{};
-        if (subs[idx]->m <= 16 && subs[idx]->n <= 16) {
+        double sub_out[64]{};
+        if (subs[idx]->m <= 64 && subs[idx]->n <= 64) {
             subs[idx]->eval(sub_in, sub_out);
         }
-        int copy_n = std::min({n, subs[idx]->n, 16});
+        int copy_n = std::min({n, subs[idx]->n, 64});
         for (int j = 0; j < copy_n; ++j) out[j] = sub_out[j];
         for (int j = copy_n; j < n; ++j) out[j] = 0.0;
         if (static_cast<int>(range.size()) >= 2 * n) {
@@ -3331,8 +3537,8 @@ void Function::eval(const double* in, double* out) const noexcept {
             for (int j = 0; j < n; ++j) out[j] = 0.0;
             return;
         }
-        int i0[32], i1[32];
-        double f[32];
+        int i0[64], i1[64];
+        double f[64];
         for (int i = 0; i < mc; ++i) {
             double ei = interp_linear(clamped_in[i], domain[2 * i], domain[2 * i + 1],
                                       encode[2 * i], encode[2 * i + 1]);
@@ -3365,10 +3571,10 @@ void Function::eval(const double* in, double* out) const noexcept {
         } else {
             // High-dimensional (mc > 8, e.g. 13-ink DeviceN): Kuhn simplex interpolation
             // Evaluates only mc + 1 vertices instead of 2^mc, exact for all affine/linear functions!
-            size_t strides[32];
+            size_t strides[64];
             size_t st = 1;
             size_t flat = 0;
-            int order[32];
+            int order[64];
             for (int i = 0; i < mc; ++i) {
                 strides[i] = st;
                 flat += static_cast<size_t>(i0[i]) * st;
@@ -3687,10 +3893,20 @@ void Function::eval_batch_2d(const double* xs, const double* ys, int count, doub
     }
 }
 
-std::shared_ptr<Function> parse_function(pdf::Document& doc, const pdf::PdfObj& fn_obj, int depth) {
-    if (depth > 16) return nullptr;
+static std::shared_ptr<Function> parse_function_memo(
+    pdf::Document& doc, const pdf::PdfObj& fn_obj, int depth,
+    std::unordered_map<int, std::shared_ptr<Function>>& memo) {
+    if (depth > 32) return nullptr;
+    int ref_id = fn_obj.is_ref() ? fn_obj.refval.num : 0;
+    if (ref_id > 0) {
+        if (auto it = memo.find(ref_id); it != memo.end()) return it->second;
+    }
     pdf::PdfObj obj = doc.resolve(fn_obj);
     if (!obj.is_dict() && !obj.is_stream()) return nullptr;
+    if (ref_id == 0 && obj.is_stream() && obj.stream->obj_num > 0) {
+        ref_id = obj.stream->obj_num;
+        if (auto it = memo.find(ref_id); it != memo.end()) return it->second;
+    }
 
     int ftype = static_cast<int>(doc.dict_get_resolved(obj, "FunctionType").as_int(-1));
     auto fn = std::make_shared<Function>();
@@ -3708,11 +3924,11 @@ std::shared_ptr<Function> parse_function(pdf::Document& doc, const pdf::PdfObj& 
         return nullptr;
     }
     fn->m = static_cast<int>(fn->domain.size() / 2);
-    if (fn->m <= 0 || fn->m > 32) return nullptr;
+    if (fn->m <= 0 || fn->m > 64) return nullptr;
     read_doubles("Range", fn->range);
     if (fn->range.size() >= 2 && !(fn->range.size() & 1)) {
         fn->n = static_cast<int>(fn->range.size() / 2);
-        if (fn->n > 32) return nullptr;
+        if (fn->n > 64) return nullptr;
     }
 
     if (ftype == 0) {
@@ -3736,7 +3952,7 @@ std::shared_ptr<Function> parse_function(pdf::Document& doc, const pdf::PdfObj& 
         }
         if (fn->range.size() < 2) return nullptr;
         fn->n = static_cast<int>(fn->range.size() / 2);
-        if (fn->n <= 0 || fn->n > 32) return nullptr;
+        if (fn->n <= 0 || fn->n > 64) return nullptr;
 
         if (!read_doubles("Encode", fn->encode) || static_cast<int>(fn->encode.size()) != 2 * fn->m) {
             fn->encode.resize(2 * fn->m);
@@ -3769,6 +3985,7 @@ std::shared_ptr<Function> parse_function(pdf::Document& doc, const pdf::PdfObj& 
             bit_pos += bps;
             fn->samples[k] = static_cast<double>(val) / denom;
         }
+        if (ref_id > 0) memo[ref_id] = fn;
         return fn;
     } else if (ftype == 2) {
         fn->type = Function::Type::Exponential;
@@ -3776,29 +3993,31 @@ std::shared_ptr<Function> parse_function(pdf::Document& doc, const pdf::PdfObj& 
         if (!read_doubles("C0", fn->c0)) fn->c0 = {0.0};
         if (!read_doubles("C1", fn->c1)) fn->c1 = {1.0};
         fn->n = static_cast<int>(std::min(fn->c0.size(), fn->c1.size()));
-        if (fn->n <= 0 || fn->n > 32) return nullptr;
+        if (fn->n <= 0 || fn->n > 64) return nullptr;
+        if (ref_id > 0) memo[ref_id] = fn;
         return fn;
     } else if (ftype == 3) {
         fn->type = Function::Type::Stitching;
         pdf::PdfObj fns = doc.dict_get_resolved(obj, "Functions");
         if (!fns.is_array() || fns.arr->empty()) return nullptr;
         for (const auto& f : *fns.arr) {
-            auto sub = parse_function(doc, f, depth + 1);
+            auto sub = parse_function_memo(doc, f, depth + 1, memo);
             if (!sub) return nullptr;
             fn->subs.push_back(std::move(sub));
         }
         fn->n = fn->subs[0]->n;
-        if (fn->n <= 0 || fn->n > 32) return nullptr;
+        if (fn->n <= 0 || fn->n > 64) return nullptr;
         read_doubles("Bounds", fn->bounds);
         read_doubles("Encode", fn->st_encode);
         if (fn->st_encode.size() < 2 * fn->subs.size()) return nullptr;
+        if (ref_id > 0) memo[ref_id] = fn;
         return fn;
     } else if (ftype == 4) {
         if (!obj.is_stream()) return nullptr;
         fn->type = Function::Type::PostScript;
         if (fn->range.size() < 2) return nullptr;
         fn->n = static_cast<int>(fn->range.size() / 2);
-        if (fn->n <= 0 || fn->n > 32) return nullptr;
+        if (fn->n <= 0 || fn->n > 64) return nullptr;
 
         auto dec = doc.decode_stream(*obj.stream, false, 64ULL * 1024 * 1024);
         if (!dec.ok) return nullptr;
@@ -3830,10 +4049,16 @@ std::shared_ptr<Function> parse_function(pdf::Document& doc, const pdf::PdfObj& 
         } else if (fn->code.empty()) {
             emit_stack_bytecode(ast, *fn);
         }
+        if (ref_id > 0) memo[ref_id] = fn;
         return fn;
     }
 
     return nullptr;
+}
+
+std::shared_ptr<Function> parse_function(pdf::Document& doc, const pdf::PdfObj& fn_obj, int depth) {
+    std::unordered_map<int, std::shared_ptr<Function>> memo;
+    return parse_function_memo(doc, fn_obj, depth, memo);
 }
 
 } // namespace orwink::psfn

@@ -1,3 +1,4 @@
+#pragma STDC FP_CONTRACT OFF
 #include "shading.hpp"
 #include <algorithm>
 #include <cmath>
@@ -7,20 +8,48 @@ namespace orwink::shading {
 
 namespace {
 
+inline constexpr int MAX_SH_COMPS = 64;
+
+inline void write_shading_pixel(comp::Surface& surf, size_t idx, RGBA src, float cov, comp::BlendMode bm) noexcept {
+    if (surf.knockout && !surf.init_backdrop.empty()) {
+        PremulRGBA bg = surf.init_backdrop[idx];
+        PremulRGBA bl = (src.a > 0.0f) ? comp::blend_pixel(bg, src, 1.0f, bm) : bg;
+        float inv = 1.0f - cov;
+        surf.pixels[idx] = {
+            bl.r * cov + surf.pixels[idx].r * inv,
+            bl.g * cov + surf.pixels[idx].g * inv,
+            bl.b * cov + surf.pixels[idx].b * inv,
+            bl.a * cov + surf.pixels[idx].a * inv
+        };
+        if (!surf.shape.empty()) surf.shape[idx] = cov + surf.shape[idx] * inv;
+        if (!surf.galpha.empty()) {
+            float sa = clamp01(src.a * cov);
+            surf.galpha[idx] = sa + surf.galpha[idx] * inv;
+        }
+    } else {
+        surf.pixels[idx] = comp::blend_pixel(surf.pixels[idx], src, cov, bm);
+        if (!surf.shape.empty()) surf.shape[idx] = cov + surf.shape[idx] * (1.0f - cov);
+        if (!surf.galpha.empty()) {
+            float sa = clamp01(src.a * cov);
+            surf.galpha[idx] = sa + surf.galpha[idx] * (1.0f - sa);
+        }
+    }
+}
+
 inline void eval_shading_color(const Shading& sh, const double* in, int in_dim,
                                float& r, float& g, float& b) noexcept {
-    double in_pad[16]{};
-    for (int i = 0; i < in_dim && i < 16; ++i) in_pad[i] = in[i];
-    double comps[16]{};
+    double in_pad[MAX_SH_COMPS]{};
+    for (int i = 0; i < in_dim && i < MAX_SH_COMPS; ++i) in_pad[i] = in[i];
+    double comps[MAX_SH_COMPS]{};
     if (!sh.fns.empty()) {
         if (sh.fns.size() == 1) {
-            if (sh.fns[0]->m <= 16 && sh.fns[0]->n <= 16) {
+            if (sh.fns[0]->m <= MAX_SH_COMPS && sh.fns[0]->n <= MAX_SH_COMPS) {
                 sh.fns[0]->eval(in_pad, comps);
             }
         } else {
-            for (size_t i = 0; i < sh.fns.size() && i < 16; ++i) {
-                double tmp[16]{};
-                if (sh.fns[i]->m <= 16 && sh.fns[i]->n <= 16) {
+            for (size_t i = 0; i < sh.fns.size() && i < MAX_SH_COMPS; ++i) {
+                double tmp[MAX_SH_COMPS]{};
+                if (sh.fns[i]->m <= MAX_SH_COMPS && sh.fns[i]->n <= MAX_SH_COMPS) {
                     sh.fns[i]->eval(in_pad, tmp);
                 }
                 comps[i] = tmp[0];
@@ -28,7 +57,7 @@ inline void eval_shading_color(const Shading& sh, const double* in, int in_dim,
         }
         sh.cs->to_rgb(comps, r, g, b);
     } else {
-        for (int i = 0; i < in_dim && i < 16; ++i) comps[i] = in[i];
+        for (int i = 0; i < in_dim && i < MAX_SH_COMPS; ++i) comps[i] = in[i];
         sh.cs->to_rgb(comps, r, g, b);
     }
 }
@@ -59,7 +88,7 @@ struct BitReader {
 
 struct MeshVertex {
     double x = 0.0, y = 0.0;
-    double c[16]{};
+    double c[MAX_SH_COMPS]{};
     int nc = 0;
 };
 
@@ -69,6 +98,7 @@ inline double decode_val(uint32_t raw, int bits, double dmin, double dmax) noexc
 }
 
 bool read_vertex(BitReader& br, const Shading& sh, int nc, MeshVertex& out) {
+    if (nc <= 0 || nc > MAX_SH_COMPS) return false;
     if (!br.has_bits(static_cast<size_t>(2 * sh.bits_per_coord + nc * sh.bits_per_comp))) return false;
     uint32_t rx = br.read(sh.bits_per_coord);
     uint32_t ry = br.read(sh.bits_per_coord);
@@ -92,7 +122,7 @@ struct FastDevVtx {
 // Reverse-order 64-bit-occlusion Gouraud triangle rasterizer (draws each pixel AT MOST ONCE!)
 inline void raster_tri_rgb_occ(const FastDevVtx& v0, const FastDevVtx& v1, const FastDevVtx& v2,
                                float alpha, comp::BlendMode bm,
-                               comp::Surface& surf, const float* clip_m, const float* sm_m,
+                               comp::Surface& surf, const comp::ClipState* clip, const comp::SoftMask* smask,
                                const raster::CoverageMask* mask_override,
                                int x0_lim, int y0_lim, int x1_lim, int y1_lim,
                                uint64_t* __restrict occ_rows, int occ_stride, int occ_y0, int& rem_px) noexcept {
@@ -109,7 +139,6 @@ inline void raster_tri_rgb_occ(const FastDevVtx& v0, const FastDevVtx& v1, const
     int bx1 = std::min(x1_lim, static_cast<int>(std::floor(max_x - 0.4999f)) + 1);
     if (bx0 >= bx1) return;
 
-    // Fast chunk-level occlusion reject: skip triangle in O(1) if all covering 64-px chunks are already full!
     int c0 = bx0 >> 6;
     int c1 = (bx1 - 1) >> 6;
     bool any_open = false;
@@ -125,15 +154,15 @@ inline void raster_tri_rgb_occ(const FastDevVtx& v0, const FastDevVtx& v1, const
     if (std::abs(area) < 1e-10f) return;
     float inv_area = 1.0f / area;
 
-    // Incremental edge-function slopes per +1 in x
     float dw0_dx = (v1.y - v2.y) * inv_area;
     float dw1_dx = (v2.y - v0.y) * inv_area;
-    const bool fast_opaque = (bm == comp::BlendMode::Normal && alpha >= 0.9999f && !clip_m && !sm_m && !mask_override);
+    const bool has_clip_m = (clip && clip->has_mask && clip->mask != nullptr);
+    const bool fast_opaque = (bm == comp::BlendMode::Normal && alpha >= 0.9999f && !has_clip_m && !smask && !mask_override &&
+                              !surf.knockout && surf.shape.empty() && surf.galpha.empty());
     const int W = surf.width;
 
     for (int y = by0; y < by1; ++y) {
         uint64_t* orow = occ_rows + static_cast<size_t>(y - occ_y0) * occ_stride;
-        // Skip row if all chunks in [c0, c1] are occluded
         bool row_open = false;
         for (int c = c0; c <= c1; ++c) {
             if (orow[c] != ~0ULL) { row_open = true; break; }
@@ -171,67 +200,9 @@ inline void raster_tri_rgb_occ(const FastDevVtx& v0, const FastDevVtx& v1, const
                 cov = mask_override->cov[static_cast<size_t>(y - mask_override->y0) * mask_override->width() + (x - mask_override->x0)];
                 if (cov <= 0.0f) continue;
             }
-            if (clip_m) { cov *= clip_m[idx]; if (cov <= 0.0f) continue; }
-            if (sm_m) { cov *= sm_m[idx]; if (cov <= 0.0f) continue; }
-            surf.pixels[idx] = comp::blend_pixel(surf.pixels[idx], {r, g, b, alpha}, cov, bm);
-        }
-    }
-}
-
-inline void raster_tri_rgb_fast(const FastDevVtx& v0, const FastDevVtx& v1, const FastDevVtx& v2,
-                                float alpha, comp::BlendMode bm,
-                                comp::Surface& surf, const float* clip_m, const float* sm_m,
-                                const raster::CoverageMask* mask_override,
-                                int x0_lim, int y0_lim, int x1_lim, int y1_lim) noexcept {
-    float min_y = std::min({v0.y, v1.y, v2.y});
-    float max_y = std::max({v0.y, v1.y, v2.y});
-    int by0 = std::max(y0_lim, static_cast<int>(std::ceil(min_y - 0.5001f)));
-    int by1 = std::min(y1_lim, static_cast<int>(std::floor(max_y - 0.4999f)) + 1);
-    if (by0 >= by1) return;
-
-    float min_x = std::min({v0.x, v1.x, v2.x});
-    float max_x = std::max({v0.x, v1.x, v2.x});
-    int bx0 = std::max(x0_lim, static_cast<int>(std::ceil(min_x - 0.5001f)));
-    int bx1 = std::min(x1_lim, static_cast<int>(std::floor(max_x - 0.4999f)) + 1);
-    if (bx0 >= bx1) return;
-
-    float area = (v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y);
-    if (std::abs(area) < 1e-10f) return;
-    float inv_area = 1.0f / area;
-
-    const bool fast_opaque = (bm == comp::BlendMode::Normal && alpha >= 0.9999f && !clip_m && !sm_m && !mask_override);
-    const int W = surf.width;
-
-    for (int y = by0; y < by1; ++y) {
-        float py = static_cast<float>(y) + 0.5f;
-        size_t row_off = static_cast<size_t>(y) * W;
-        for (int x = bx0; x < bx1; ++x) {
-            float px = static_cast<float>(x) + 0.5f;
-            float w0 = ((v1.x - px) * (v2.y - py) - (v2.x - px) * (v1.y - py)) * inv_area;
-            if (w0 < -1e-5f) continue;
-            float w1 = ((v2.x - px) * (v0.y - py) - (v0.x - px) * (v2.y - py)) * inv_area;
-            if (w1 < -1e-5f) continue;
-            float w2 = 1.0f - w0 - w1;
-            if (w2 < -1e-5f) continue;
-
-            float r = clamp01(w0 * v0.r + w1 * v1.r + w2 * v2.r);
-            float g = clamp01(w0 * v0.g + w1 * v1.g + w2 * v2.g);
-            float b = clamp01(w0 * v0.b + w1 * v1.b + w2 * v2.b);
-            size_t idx = row_off + x;
-            if (fast_opaque) {
-                surf.pixels[idx] = {r, g, b, 1.0f};
-                continue;
-            }
-            float cov = 1.0f;
-            if (mask_override) {
-                if (x < mask_override->x0 || x >= mask_override->x1 ||
-                    y < mask_override->y0 || y >= mask_override->y1) continue;
-                cov = mask_override->cov[static_cast<size_t>(y - mask_override->y0) * mask_override->width() + (x - mask_override->x0)];
-                if (cov <= 0.0f) continue;
-            }
-            if (clip_m) { cov *= clip_m[idx]; if (cov <= 0.0f) continue; }
-            if (sm_m) { cov *= sm_m[idx]; if (cov <= 0.0f) continue; }
-            surf.pixels[idx] = comp::blend_pixel(surf.pixels[idx], {r, g, b, alpha}, cov, bm);
+            if (has_clip_m) { cov *= clip->mask_at(x, y); if (cov <= 0.0f) continue; }
+            if (smask) { cov *= smask->at(x, y); if (cov <= 0.0f) continue; }
+            write_shading_pixel(surf, idx, {r, g, b, alpha}, cov, bm);
         }
     }
 }
@@ -255,10 +226,8 @@ void raster_gouraud_triangle(const Shading& sh, const MeshVertex& v0, const Mesh
     int by1 = std::min(y1_lim, static_cast<int>(std::ceil(std::max({p0.y, p1.y, p2.y}))));
     if (bx0 >= bx1 || by0 >= by1) return;
 
-    const float* clip_m = (clip.has_mask && clip.mask) ? clip.mask->data() : nullptr;
-    const float* sm_m = (smask && smask->width == surf.width && smask->height == surf.height)
-                        ? smask->alpha.data() : nullptr;
-    const int nc = v0.nc;
+    const bool has_clip_m = (clip.has_mask && clip.mask != nullptr);
+    const int nc = std::min(v0.nc, MAX_SH_COMPS);
 
     for (int y = by0; y < by1; ++y) {
         double py = static_cast<double>(y) + 0.5;
@@ -270,6 +239,12 @@ void raster_gouraud_triangle(const Shading& sh, const MeshVertex& v0, const Mesh
             double w2 = 1.0 - w0 - w1;
             if (w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6) continue;
 
+            if (sh.has_bbox) {
+                double sx = w0 * v0.x + w1 * v1.x + w2 * v2.x;
+                double sy = w0 * v0.y + w1 * v1.y + w2 * v2.y;
+                if (sx < sh.bbox.x0 || sx > sh.bbox.x1 || sy < sh.bbox.y0 || sy > sh.bbox.y1) continue;
+            }
+
             float cov = 1.0f;
             if (mask_override) {
                 if (x < mask_override->x0 || x >= mask_override->x1 ||
@@ -277,17 +252,16 @@ void raster_gouraud_triangle(const Shading& sh, const MeshVertex& v0, const Mesh
                 cov = mask_override->cov[static_cast<size_t>(y - mask_override->y0) * mask_override->width() + (x - mask_override->x0)];
                 if (cov <= 0.0f) continue;
             }
-            size_t idx = row_off + x;
-            if (clip_m) { cov *= clip_m[idx]; if (cov <= 0.0f) continue; }
-            if (sm_m) { cov *= sm_m[idx]; if (cov <= 0.0f) continue; }
+            if (has_clip_m) { cov *= clip.mask_at(x, y); if (cov <= 0.0f) continue; }
+            if (smask) { cov *= smask->at(x, y); if (cov <= 0.0f) continue; }
 
-            double comps[16];
+            double comps[MAX_SH_COMPS];
             for (int c = 0; c < nc; ++c) {
                 comps[c] = w0 * v0.c[c] + w1 * v1.c[c] + w2 * v2.c[c];
             }
             float r, g, b;
             eval_shading_color(sh, comps, nc, r, g, b);
-            surf.pixels[idx] = comp::blend_pixel(surf.pixels[idx], {r, g, b, alpha}, cov, bm);
+            write_shading_pixel(surf, row_off + x, {r, g, b, alpha}, cov, bm);
         }
     }
 }
@@ -314,7 +288,7 @@ inline Vec2 eval_tensor_pt(const Vec2 p[4][4], double u, double v) noexcept {
     return res;
 }
 
-void raster_tensor_patch(const Shading& sh, const Vec2 p[4][4], const double c[4][16], int nc,
+void raster_tensor_patch(const Shading& sh, const Vec2 p[4][4], const double c[4][MAX_SH_COMPS], int nc,
                          const Mat& ctm, float alpha, comp::BlendMode bm,
                          comp::Surface& surf, const comp::ClipState& clip,
                          const comp::SoftMask* smask, const raster::CoverageMask* mask_override,
@@ -378,8 +352,8 @@ std::shared_ptr<Shading> parse_shading(pdf::Document& doc, const pdf::PdfObj& sh
     if (const pdf::PdfObj* bg = obj.dict_get("Background")) {
         pdf::PdfObj bga = doc.resolve(*bg);
         if (bga.is_array() && static_cast<int>(bga.arr->size()) >= sh->cs->n_comps) {
-            double c[16]{};
-            for (int i = 0; i < sh->cs->n_comps && i < 16; ++i) {
+            double c[MAX_SH_COMPS]{};
+            for (int i = 0; i < sh->cs->n_comps && i < MAX_SH_COMPS; ++i) {
                 c[i] = doc.resolve((*bga.arr)[i]).as_num(0.0);
             }
             float r, g, b;
@@ -478,9 +452,7 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
     int y1 = std::clamp(static_cast<int>(std::ceil(bounds.y1)), 0, surf.height);
     if (x0 >= x1 || y0 >= y1) return;
 
-    const float* clip_m = (clip.has_mask && clip.mask) ? clip.mask->data() : nullptr;
-    const float* sm_m = (smask && smask->width == surf.width && smask->height == surf.height)
-                        ? smask->alpha.data() : nullptr;
+    const bool has_clip_m = (clip.has_mask && clip.mask != nullptr);
 
     // Paint background if specified (and not inside `sh` operator? Note: ISO 32000 says Background is only
     // painted when shading is used as a Pattern, not by `sh` — mask_override != nullptr indicates Pattern!)
@@ -508,16 +480,50 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
                                         : ((bw >= 512 && bh >= 64) ? 2 : std::max(1, 512 / std::max(1, bw)));
             size_t num_tasks = static_cast<size_t>((bh + rows_per_task - 1) / rows_per_task);
             // Two-step exact inverse: dev -> user (inv_ctm) -> fn domain (inv_fn_mat) preserves full f64 precision!
-            double fn_det = sh.fn_matrix.a * sh.fn_matrix.d - sh.fn_matrix.b * sh.fn_matrix.c;
-            double inv_fdet = (std::abs(fn_det) > 1e-30) ? (1.0 / fn_det) : 0.0;
-            double fm_ia = sh.fn_matrix.d * inv_fdet;
-            double fm_ib = -sh.fn_matrix.b * inv_fdet;
-            double fm_ic = -sh.fn_matrix.c * inv_fdet;
-            double fm_id = sh.fn_matrix.a * inv_fdet;
-            double fm_e = sh.fn_matrix.e, fm_f = sh.fn_matrix.f;
-
             const bool ctm_axis = (ctm.b == 0.0 && ctm.c == 0.0 && ctm.a != 0.0 && ctm.d != 0.0);
             const bool fn_axis = (sh.fn_matrix.b == 0.0 && sh.fn_matrix.c == 0.0 && sh.fn_matrix.a != 0.0 && sh.fn_matrix.d != 0.0);
+            double fn_det = sh.fn_matrix.a * sh.fn_matrix.d - sh.fn_matrix.b * sh.fn_matrix.c;
+            double inv_fdet = (std::abs(fn_det) > 1e-30) ? (1.0 / fn_det) : 0.0;
+            double fm_ia = fn_axis ? (1.0 / sh.fn_matrix.a) : (sh.fn_matrix.d * inv_fdet);
+            double fm_ib = fn_axis ? 0.0 : (-sh.fn_matrix.b * inv_fdet);
+            double fm_ic = fn_axis ? 0.0 : (-sh.fn_matrix.c * inv_fdet);
+            double fm_id = fn_axis ? (1.0 / sh.fn_matrix.d) : (sh.fn_matrix.a * inv_fdet);
+            double fm_e = sh.fn_matrix.e, fm_f = sh.fn_matrix.f;
+
+            // Continued-fraction rational recovery for axis-aligned CTM scales (eliminates 1-ULP page_to_dev drift on oraculo/firmamento!)
+            auto recover_rational = [](double v, int64_t& out_n, int64_t& out_d) -> bool {
+                double av = std::abs(v);
+                if (!(av > 1e-9 && av < 1e9)) return false;
+                double x = av;
+                int64_t h0 = 0, h1 = 1, k0 = 1, k1 = 0;
+                for (int it = 0; it < 24; ++it) {
+                    int64_t a_i = static_cast<int64_t>(std::floor(x));
+                    int64_t h2 = a_i * h1 + h0;
+                    int64_t k2 = a_i * k1 + k0;
+                    if (k2 > 16384 || h2 > 100000000LL) break;
+                    h0 = h1; h1 = h2;
+                    k0 = k1; k1 = k2;
+                    double approx = static_cast<double>(h1) / static_cast<double>(k1);
+                    if (std::abs(av - approx) <= 1e-13 * av) {
+                        out_n = (v < 0.0) ? -h1 : h1;
+                        out_d = k1;
+                        return true;
+                    }
+                    double rem = x - static_cast<double>(a_i);
+                    if (rem < 1e-13) break;
+                    x = 1.0 / rem;
+                }
+                return false;
+            };
+            int64_t rat_an = 0, rat_ad = 1, rat_dn = 0, rat_dd = 1;
+            const bool rat_a_ok = ctm_axis && recover_rational(ctm.a, rat_an, rat_ad);
+            const bool rat_d_ok = ctm_axis && recover_rational(ctm.d, rat_dn, rat_dd);
+            const double rat_e_page = rat_a_ok ? (ctm.e * static_cast<double>(rat_ad) / static_cast<double>(rat_an)) : 0.0;
+            const double rat_f_page = rat_d_ok ? (ctm.f * static_cast<double>(rat_dd) / static_cast<double>(-rat_dn)) : 0.0;
+            const bool rat_e_int = rat_a_ok && (std::abs(rat_e_page - std::round(rat_e_page)) < 1e-9);
+            const bool rat_f_int = rat_d_ok && (rat_dn < 0) && (std::abs(rat_f_page - std::round(rat_f_page)) < 1e-9);
+            const double rat_e_exact = std::round(rat_e_page);
+            const double rat_f_exact = std::round(rat_f_page);
 
             ThreadPool::global().parallel_for(num_tasks, [&](size_t tidx) {
                 int ry0 = y0 + static_cast<int>(tidx) * rows_per_task;
@@ -537,7 +543,12 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
 
                 for (int y = ry0; y < ry1; ++y) {
                     double py = static_cast<double>(y) + 0.5;
-                    double up_y_axis = ctm_axis ? ((py - ctm.f) / ctm.d) : 0.0;
+                    double up_y_axis = 0.0;
+                    if (ctm_axis) {
+                        if (rat_f_int) up_y_axis = rat_f_exact - (py * static_cast<double>(rat_dd)) / static_cast<double>(-rat_dn);
+                        else if (rat_d_ok) up_y_axis = ((py - ctm.f) * static_cast<double>(rat_dd)) / static_cast<double>(rat_dn);
+                        else up_y_axis = (py - ctm.f) / ctm.d;
+                    }
                     size_t row_off = static_cast<size_t>(y) * surf.width;
                     for (int x = x0; x < x1; ++x) {
                         float cov = 1.0f;
@@ -546,13 +557,22 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
                             if (cov <= 0.0f) continue;
                         }
                         size_t idx = row_off + x;
-                        if (clip_m) { cov *= clip_m[idx]; if (cov <= 0.0f) continue; }
-                        if (sm_m) { cov *= sm_m[idx]; if (cov <= 0.0f) continue; }
+                        if (has_clip_m) { cov *= clip.mask_at(x, y); if (cov <= 0.0f) continue; }
+                        if (smask) { cov *= smask->at(x, y); if (cov <= 0.0f) continue; }
                         double px = static_cast<double>(x) + 0.5;
-                        Vec2 up = ctm_axis ? Vec2{(px - ctm.e) / ctm.a, up_y_axis} : inv_ctm.apply(px, py);
+                        Vec2 up;
+                        if (ctm_axis) {
+                            double up_x = rat_e_int ? ((px * static_cast<double>(rat_ad)) / static_cast<double>(rat_an) - rat_e_exact)
+                                        : (rat_a_ok ? (((px - ctm.e) * static_cast<double>(rat_ad)) / static_cast<double>(rat_an))
+                                                    : ((px - ctm.e) / ctm.a));
+                            up = {up_x, up_y_axis};
+                        } else {
+                            up = inv_ctm.apply(px, py);
+                        }
+                        if (sh.has_bbox && (up.x < sh.bbox.x0 || up.x > sh.bbox.x1 || up.y < sh.bbox.y0 || up.y > sh.bbox.y1)) continue;
                         double dx = up.x - fm_e, dy = up.y - fm_f;
-                        Vec2 u = fn_axis ? Vec2{dx / sh.fn_matrix.a, dy / sh.fn_matrix.d}
-                                         : Vec2{fm_ia * dx + fm_ic * dy, fm_ib * dx + fm_id * dy};
+                        Vec2 u{fm_ia * dx + fm_ic * dy, fm_ib * dx + fm_id * dy};
+                        (void)fn_axis;
                         if (u.x < sh.domain[0] || u.x > sh.domain[1] ||
                             u.y < sh.domain[2] || u.y > sh.domain[3]) continue;
                         xs.push_back(u.x);
@@ -566,10 +586,10 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
 
                 const bool fast_rgb_opaque = (sh.cs->kind == color::ColorSpace::Kind::DeviceRGB &&
                                               bm == comp::BlendMode::Normal && alpha >= 0.9999f &&
-                                              surf.shape.empty() && surf.galpha.empty());
+                                              !surf.knockout && surf.shape.empty() && surf.galpha.empty());
                 if (sh.fns.size() == 1) {
                     int nout = sh.fns[0]->n;
-                    if (nout <= 0 || nout > 16) return;
+                    if (nout <= 0 || nout > MAX_SH_COMPS) return;
                     thread_local std::vector<double> out_buf;
                     out_buf.resize(static_cast<size_t>(cnt) * static_cast<size_t>(nout));
                     sh.fns[0]->eval_batch_2d(xs.data(), ys.data(), cnt, out_buf.data());
@@ -587,28 +607,28 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
                                 surf.pixels[idxs[k]] = comp::blend_pixel(surf.pixels[idxs[k]], {r, g, b, 1.0f}, c, bm);
                             }
                         } else {
-                            double cpad[16]{};
+                            double cpad[MAX_SH_COMPS]{};
                             for (int j = 0; j < nout; ++j) cpad[j] = comps[j];
                             sh.cs->to_rgb(cpad, r, g, b);
-                            surf.pixels[idxs[k]] = comp::blend_pixel(surf.pixels[idxs[k]], {r, g, b, alpha}, covs[k], bm);
+                            write_shading_pixel(surf, idxs[k], {r, g, b, alpha}, covs[k], bm);
                         }
                     }
                 } else {
-                    size_t nfns = std::min<size_t>(sh.fns.size(), 16);
-                    std::vector<double> out_buf(static_cast<size_t>(cnt) * 16, 0.0);
+                    size_t nfns = std::min<size_t>(sh.fns.size(), MAX_SH_COMPS);
+                    std::vector<double> out_buf(static_cast<size_t>(cnt) * MAX_SH_COMPS, 0.0);
                     for (size_t fi = 0; fi < nfns; ++fi) {
                         int fn_n = sh.fns[fi]->n;
-                        if (fn_n <= 0 || fn_n > 16) continue;
+                        if (fn_n <= 0 || fn_n > MAX_SH_COMPS) continue;
                         std::vector<double> tmp(static_cast<size_t>(cnt) * static_cast<size_t>(fn_n), 0.0);
                         sh.fns[fi]->eval_batch_2d(xs.data(), ys.data(), cnt, tmp.data());
                         for (int k = 0; k < cnt; ++k) {
-                            out_buf[static_cast<size_t>(k) * 16 + fi] = tmp[static_cast<size_t>(k) * static_cast<size_t>(fn_n)];
+                            out_buf[static_cast<size_t>(k) * MAX_SH_COMPS + fi] = tmp[static_cast<size_t>(k) * static_cast<size_t>(fn_n)];
                         }
                     }
                     for (int k = 0; k < cnt; ++k) {
                         float r, g, b;
-                        sh.cs->to_rgb(out_buf.data() + static_cast<size_t>(k) * 16, r, g, b);
-                        surf.pixels[idxs[k]] = comp::blend_pixel(surf.pixels[idxs[k]], {r, g, b, alpha}, covs[k], bm);
+                        sh.cs->to_rgb(out_buf.data() + static_cast<size_t>(k) * MAX_SH_COMPS, r, g, b);
+                        write_shading_pixel(surf, idxs[k], {r, g, b, alpha}, covs[k], bm);
                     }
                 }
             });
@@ -628,21 +648,22 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
                     if (cov <= 0.0f) continue;
                 }
                 size_t idx = row_off + x;
-                if (clip_m) { cov *= clip_m[idx]; if (cov <= 0.0f) continue; }
-                if (sm_m) { cov *= sm_m[idx]; if (cov <= 0.0f) continue; }
+                if (has_clip_m) { cov *= clip.mask_at(x, y); if (cov <= 0.0f) continue; }
+                if (smask) { cov *= smask->at(x, y); if (cov <= 0.0f) continue; }
 
                 double px = static_cast<double>(x) + 0.5;
+                Vec2 p = inv_ctm.apply(px, py);
+                if (sh.has_bbox && (p.x < sh.bbox.x0 || p.x > sh.bbox.x1 || p.y < sh.bbox.y0 || p.y > sh.bbox.y1)) continue;
 
                 if (sh.type == 1) {
-                    Vec2 u = dev_to_fn.apply(px, py);
+                    Vec2 u = inv_fn_mat.apply(p.x, p.y);
                     if (u.x < sh.domain[0] || u.x > sh.domain[1] ||
                         u.y < sh.domain[2] || u.y > sh.domain[3]) continue;
                     double in[2] = {u.x, u.y};
                     float r, g, b;
                     eval_shading_color(sh, in, 2, r, g, b);
-                    surf.pixels[idx] = comp::blend_pixel(surf.pixels[idx], {r, g, b, alpha}, cov, bm);
+                    write_shading_pixel(surf, idx, {r, g, b, alpha}, cov, bm);
                 } else if (sh.type == 2) {
-                    Vec2 p = inv_ctm.apply(px, py);
                     double dx = sh.coords[2] - sh.coords[0];
                     double dy = sh.coords[3] - sh.coords[1];
                     double d2 = dx * dx + dy * dy;
@@ -658,9 +679,8 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
                     double t = sh.t_domain[0] + s * (sh.t_domain[1] - sh.t_domain[0]);
                     float r, g, b;
                     eval_shading_color(sh, &t, 1, r, g, b);
-                    surf.pixels[idx] = comp::blend_pixel(surf.pixels[idx], {r, g, b, alpha}, cov, bm);
+                    write_shading_pixel(surf, idx, {r, g, b, alpha}, cov, bm);
                 } else if (sh.type == 3) {
-                    Vec2 p = inv_ctm.apply(px, py);
                     double cx0 = sh.coords[0], cy0 = sh.coords[1], r0 = sh.coords[2];
                     double cx1 = sh.coords[3], cy1 = sh.coords[4], r1 = sh.coords[5];
                     double dcx = cx1 - cx0, dcy = cy1 - cy0, dr = r1 - r0;
@@ -691,7 +711,6 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
                             double s1 = (-B + sq) / (2.0 * A);
                             double s2 = (-B - sq) / (2.0 * A);
                             if (s1 < s2) std::swap(s1, s2);
-                            // Larger s is painted on top
                             if (accept(s1)) { s_val = s1; found = true; }
                             else if (accept(s2)) { s_val = s2; found = true; }
                         }
@@ -701,7 +720,7 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
                     double t = sh.t_domain[0] + s_clamped * (sh.t_domain[1] - sh.t_domain[0]);
                     float r, g, b;
                     eval_shading_color(sh, &t, 1, r, g, b);
-                    surf.pixels[idx] = comp::blend_pixel(surf.pixels[idx], {r, g, b, alpha}, cov, bm);
+                    write_shading_pixel(surf, idx, {r, g, b, alpha}, cov, bm);
                 }
             }
         });
@@ -715,7 +734,7 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
     if (sh.type == 4) {
         auto read_t4_vtx = [&](uint32_t& flag_out, MeshVertex& vout) -> bool {
             if (!br.has_bits(static_cast<size_t>(sh.bits_per_flag))) return false;
-            flag_out = br.read(sh.bits_per_flag);
+            flag_out = br.read(sh.bits_per_flag) & 3u;
             if (!read_vertex(br, sh, nc, vout)) return false;
             // ISO 32000 §8.7.4.5.5: each Type 4 vertex record is padded to a byte boundary!
             br.bit_pos = (br.bit_pos + 7ULL) & ~7ULL;
@@ -759,7 +778,7 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
         // Fast parallel banded path for DeviceRGB + no-function Type 5 meshes (e.g. malla 3000x3000!)
         // Zero global vertex buffer (O(vpr) per thread!), exact painter's order within each output band!
         const bool fast_rgb = (sh.fns.empty() && sh.cs->kind == color::ColorSpace::Kind::DeviceRGB &&
-                               nc == 3 && sh.bits_per_coord <= 16);
+                               nc == 3 && sh.bits_per_coord <= 16 && !sh.has_bbox);
         const bool fast_16_8 = (fast_rgb && sh.bits_per_coord == 16 && sh.bits_per_comp == 8);
 
         if (fast_rgb && num_rows * static_cast<size_t>(vpr) >= 16384) {
@@ -865,7 +884,7 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
             int bh = y1 - y0;
             constexpr int BAND_H = 32;
             const int occ_stride = (surf.width + 63) >> 6;
-            const bool need_band_comp = (bm != comp::BlendMode::Normal || alpha < 0.9999f || sm_m != nullptr ||
+            const bool need_band_comp = (bm != comp::BlendMode::Normal || alpha < 0.9999f || smask != nullptr ||
                                          surf.knockout || !surf.shape.empty() || !surf.galpha.empty());
             size_t nbands = static_cast<size_t>((bh + BAND_H - 1) / BAND_H);
             ThreadPool::global().parallel_for(nbands, [&](size_t bi) {
@@ -901,9 +920,9 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
                         const FastDevVtx* pa = row_a.data();
                         const FastDevVtx* pb = row_b.data();
                         for (int i = vpr - 2; i >= 0 && rem_px > 0; --i) {
-                            raster_tri_rgb_occ(pa[i + 1], pb[i + 1], pb[i], alpha, bm, surf, clip_m, sm_m, mask_override,
+                            raster_tri_rgb_occ(pa[i + 1], pb[i + 1], pb[i], alpha, bm, surf, &clip, smask, mask_override,
                                                x0, by0, x1, by1, occ_rows.data(), occ_stride, by0, rem_px);
-                            raster_tri_rgb_occ(pa[i], pa[i + 1], pb[i], alpha, bm, surf, clip_m, sm_m, mask_override,
+                            raster_tri_rgb_occ(pa[i], pa[i + 1], pb[i], alpha, bm, surf, &clip, smask, mask_override,
                                                x0, by0, x1, by1, occ_rows.data(), occ_stride, by0, rem_px);
                         }
                         row_b.swap(row_a);
@@ -953,11 +972,11 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
                                 if (cov <= 0.0f) continue;
                             }
                             size_t idx = dst_row + x;
-                            if (clip_m) { cov *= clip_m[idx]; if (cov <= 0.0f) continue; }
-                            if (sm_m) { cov *= sm_m[idx]; if (cov <= 0.0f) continue; }
+                            if (has_clip_m) { cov *= clip.mask_at(x, y); if (cov <= 0.0f) continue; }
+                            if (smask) { cov *= smask->at(x, y); if (cov <= 0.0f) continue; }
                             float inv_a = 1.0f / sp.a;
                             RGBA src{clamp01(sp.r * inv_a), clamp01(sp.g * inv_a), clamp01(sp.b * inv_a), clamp01(sp.a * alpha)};
-                            surf.pixels[idx] = comp::blend_pixel(surf.pixels[idx], src, cov, bm);
+                            write_shading_pixel(surf, idx, src, cov, bm);
                         }
                     }
                 }
@@ -988,8 +1007,8 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
             return {decode_val(rx, sh.bits_per_coord, sh.decode[0], sh.decode[1]),
                     decode_val(ry, sh.bits_per_coord, sh.decode[2], sh.decode[3])};
         };
-        auto read_col = [&](double out_c[16]) {
-            for (int i = 0; i < nc; ++i) {
+        auto read_col = [&](double out_c[MAX_SH_COMPS]) {
+            for (int i = 0; i < nc && i < MAX_SH_COMPS; ++i) {
                 uint32_t rc = br.read(sh.bits_per_comp);
                 double cmin = (static_cast<size_t>(4 + 2 * i + 1) < sh.decode.size()) ? sh.decode[4 + 2 * i] : 0.0;
                 double cmax = (static_cast<size_t>(4 + 2 * i + 1) < sh.decode.size()) ? sh.decode[4 + 2 * i + 1] : 1.0;
@@ -998,13 +1017,13 @@ void render_shading(const Shading& sh, const Mat& ctm, float alpha,
         };
 
         Vec2 prev_p[4][4]{};
-        double prev_c[4][16]{};
+        double prev_c[4][MAX_SH_COMPS]{};
         bool has_prev = false;
 
         while (br.has_bits(static_cast<size_t>(sh.bits_per_flag))) {
-            uint32_t flag = br.read(sh.bits_per_flag);
+            uint32_t flag = br.read(sh.bits_per_flag) & 3u;
             Vec2 p[4][4]{};
-            double c[4][16]{};
+            double c[4][MAX_SH_COMPS]{};
 
             if (flag == 0) {
                 if (sh.type == 6) {

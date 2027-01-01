@@ -27,6 +27,7 @@ struct PdfRef {
 
 struct PdfStream {
     PdfDict dict;
+    bool dict_sorted = false;
     // Either slice into the mmap'd file (offset, length) or owned bytes
     size_t file_offset = 0;
     size_t raw_length = 0;
@@ -51,6 +52,7 @@ struct PdfObj {
     };
 
     Kind kind = Kind::Null;
+    bool dict_sorted = false;
     union {
         bool bval;
         int64_t ival;
@@ -62,7 +64,7 @@ struct PdfObj {
     std::shared_ptr<PdfDict> dict;
     std::shared_ptr<PdfStream> stream;
 
-    PdfObj() noexcept : kind(Kind::Null), ival(0) {}
+    PdfObj() noexcept : kind(Kind::Null), dict_sorted(false), ival(0) {}
     static PdfObj make_null() noexcept { return PdfObj(); }
     static PdfObj make_bool(bool b) noexcept { PdfObj o; o.kind = Kind::Bool; o.bval = b; return o; }
     static PdfObj make_int(int64_t v) noexcept { PdfObj o; o.kind = Kind::Int; o.ival = v; return o; }
@@ -75,11 +77,11 @@ struct PdfObj {
     static PdfObj make_array(PdfArray a) {
         PdfObj o; o.kind = Kind::Array; o.arr = std::make_shared<PdfArray>(std::move(a)); return o;
     }
-    static PdfObj make_dict(PdfDict d) {
-        PdfObj o; o.kind = Kind::Dict; o.dict = std::make_shared<PdfDict>(std::move(d)); return o;
+    static PdfObj make_dict(PdfDict d, bool sorted = false) {
+        PdfObj o; o.kind = Kind::Dict; o.dict_sorted = sorted; o.dict = std::make_shared<PdfDict>(std::move(d)); return o;
     }
     static PdfObj make_stream(std::shared_ptr<PdfStream> st) {
-        PdfObj o; o.kind = Kind::Stream; o.stream = std::move(st); return o;
+        PdfObj o; o.kind = Kind::Stream; o.dict_sorted = st ? st->dict_sorted : false; o.stream = std::move(st); return o;
     }
 
     bool is_null() const noexcept { return kind == Kind::Null; }
@@ -101,7 +103,11 @@ struct PdfObj {
     }
     int64_t as_int(int64_t def = 0) const noexcept {
         if (kind == Kind::Int) return ival;
-        if (kind == Kind::Real && std::isfinite(rval)) return static_cast<int64_t>(rval);
+        if (kind == Kind::Real && std::isfinite(rval)) {
+            if (rval >= 9223372036854774784.0) return INT64_MAX;
+            if (rval <= -9223372036854775808.0) return INT64_MIN;
+            return static_cast<int64_t>(rval);
+        }
         return def;
     }
     bool as_bool(bool def = false) const noexcept {
@@ -117,6 +123,15 @@ struct PdfObj {
     const PdfObj* dict_get(std::string_view key) const noexcept {
         const PdfDict* d = get_dict();
         if (!d) return nullptr;
+        bool is_sorted = (kind == Kind::Stream && stream) ? stream->dict_sorted : dict_sorted;
+        if (is_sorted) {
+            auto it = std::lower_bound(d->begin(), d->end(), key,
+                [](const std::pair<std::string, PdfObj>& kv, std::string_view k) noexcept {
+                    return std::string_view(kv.first) < k;
+                });
+            if (it != d->end() && it->first == key) return &it->second;
+            return nullptr;
+        }
         for (auto it = d->rbegin(); it != d->rend(); ++it) {
             if (it->first == key) return &it->second;
         }
@@ -274,6 +289,7 @@ private:
 
     // Optional Content Groups default off set (by indirect object number)
     std::unordered_set<int> ocg_off_;
+    std::unordered_map<uintptr_t, bool> ocg_vis_cache_;
     bool ocg_base_on_ = true;
 
     // Small LRU cache for decompressed Object Streams (vital for 1M-page Infinito!)
@@ -281,9 +297,9 @@ private:
     std::deque<int> objstm_lru_;
     static constexpr size_t MAX_OBJSTM_CACHE = 16;
 
-    // Cache of frequently accessed indirect objects (not huge streams)
+    // Cache of indirect objects (including stream metadata/dicts, excluding owned decoded payloads)
     std::unordered_map<int, PdfObj> obj_cache_;
-    static constexpr size_t MAX_OBJ_CACHE = 4096;
+    static constexpr size_t MAX_OBJ_CACHE = 8192;
 
     // Active resolution stack to catch circular references
     std::unordered_set<int> resolving_;

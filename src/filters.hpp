@@ -2,6 +2,7 @@
 
 #include "base.hpp"
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -34,17 +35,38 @@ bool apply_predictor(std::span<const uint8_t> in, std::vector<uint8_t>& out,
 void unfilter_png_row(uint8_t filter_type, uint8_t* row_cur, const uint8_t* row_prev,
                       size_t row_bytes, int bpp) noexcept;
 
+// Composable streaming byte source for arbitrarily chained filters (bounded 64 KB/stage!)
+class ByteSource {
+public:
+    virtual ~ByteSource() = default;
+    // Pull up to `want` bytes into `dst`. Returns 0 only on EOF or error.
+    virtual size_t read(uint8_t* dst, size_t want) = 0;
+};
+
+std::unique_ptr<ByteSource> make_span_source(std::span<const uint8_t> data);
+std::unique_ptr<ByteSource> make_ascii_hex_source(std::unique_ptr<ByteSource> up);
+std::unique_ptr<ByteSource> make_ascii85_source(std::unique_ptr<ByteSource> up);
+std::unique_ptr<ByteSource> make_rle_source(std::unique_ptr<ByteSource> up);
+std::unique_ptr<ByteSource> make_flate_source(std::unique_ptr<ByteSource> up);
+std::unique_ptr<ByteSource> make_lzw_source(std::unique_ptr<ByteSource> up, const LzwParams& p);
+std::unique_ptr<ByteSource> make_predictor_source(std::unique_ptr<ByteSource> up, const PredictorParams& p);
+
 // Streaming Inflate decoder for huge streams (e.g., Gigapixel 6 GB images decoded row-by-row)
 class InflateStream {
 public:
     InflateStream() = default;
     void reset(std::span<const uint8_t> input);
+    void reset(ByteSource* upstream);
 
     // Pull up to `want` decompressed bytes into `dst`. Returns bytes written (0 on EOF or error).
     size_t read(uint8_t* dst, size_t want);
     bool eof() const noexcept { return done_; }
     bool error() const noexcept { return err_; }
     size_t bytes_consumed() const noexcept { return in_pos_; }
+    size_t exact_bytes_consumed() const noexcept {
+        size_t buffered = (nbits_ > 0) ? static_cast<size_t>(nbits_ / 8) : 0;
+        return (in_pos_ >= buffered) ? (in_pos_ - buffered) : 0;
+    }
 
 private:
     static constexpr int HUFF_FAST_BITS = 11;
@@ -64,6 +86,7 @@ private:
     inline void refill() noexcept {
         if (nbits_ <= 0) { bitbuf_ = 0; nbits_ = 0; }
         else if (nbits_ < 64) bitbuf_ &= (1ULL << nbits_) - 1ULL;
+        if (upstream_ && in_pos_ + 8 > in_len_) refill_upstream();
         while (nbits_ <= 56 && in_pos_ < in_len_) {
             bitbuf_ |= static_cast<uint64_t>(in_data_[in_pos_++]) << nbits_;
             nbits_ += 8;
@@ -114,9 +137,12 @@ private:
     }
 
     int decode_sym_slow(const HuffTable& t) noexcept;
+    void refill_upstream() noexcept;
     bool start_block();
     void init_fixed_tables();
 
+    ByteSource* upstream_ = nullptr;
+    std::vector<uint8_t> up_buf_;
     const uint8_t* in_data_ = nullptr;
     size_t in_len_ = 0;
     size_t in_pos_ = 0;

@@ -139,6 +139,63 @@ inline void blend_premul_over_span(PremulRGBA* __restrict dst,
     }
 }
 
+// Fast premultiplied source-over compositing of a flat color with uint8 coverage mask [0..255]
+// dst = src * (m/255) + dst * (1 - src.a * (m/255))
+inline void blend_glyph_u8_over_span(PremulRGBA* __restrict dst,
+                                     const uint8_t* __restrict mask,
+                                     int count,
+                                     PremulRGBA src) noexcept {
+    const float sr = src.r, sg = src.g, sb = src.b, sa = src.a;
+    constexpr float INV255 = 1.0f / 255.0f;
+    int i = 0;
+#if defined(__AVX2__)
+    const __m256 vsrc = _mm256_setr_ps(sr, sg, sb, sa, sr, sg, sb, sa);
+    const __m256 vone = _mm256_set1_ps(1.0f);
+    const __m256 vsa  = _mm256_set1_ps(sa);
+    for (; i + 2 <= count; i += 2) {
+        uint8_t m0 = mask[i];
+        uint8_t m1 = mask[i + 1];
+        if ((m0 | m1) == 0) continue;
+        float c0 = static_cast<float>(m0) * INV255;
+        float c1 = static_cast<float>(m1) * INV255;
+        __m256 vc = _mm256_setr_ps(c0, c0, c0, c0, c1, c1, c1, c1);
+        __m256 vdst = _mm256_loadu_ps(reinterpret_cast<const float*>(dst + i));
+        __m256 vinv = _mm256_sub_ps(vone, _mm256_mul_ps(vsa, vc));
+        __m256 vout = _mm256_add_ps(_mm256_mul_ps(vsrc, vc), _mm256_mul_ps(vdst, vinv));
+        _mm256_storeu_ps(reinterpret_cast<float*>(dst + i), vout);
+    }
+#elif defined(__aarch64__)
+    const float32x4_t vsrc = {sr, sg, sb, sa};
+    for (; i < count; ++i) {
+        uint8_t m = mask[i];
+        if (m == 0) continue;
+        if (m == 255 && sa >= 1.0f) {
+            dst[i] = src;
+        } else {
+            float c = static_cast<float>(m) * INV255;
+            float32x4_t vdst = vld1q_f32(reinterpret_cast<const float*>(dst + i));
+            float32x4_t vout = vfmaq_n_f32(vmulq_n_f32(vdst, 1.0f - sa * c), vsrc, c);
+            vst1q_f32(reinterpret_cast<float*>(dst + i), vout);
+        }
+    }
+    return;
+#endif
+    for (; i < count; ++i) {
+        uint8_t m = mask[i];
+        if (m == 0) continue;
+        if (m == 255 && sa >= 1.0f) {
+            dst[i] = src;
+        } else {
+            float c = static_cast<float>(m) * INV255;
+            float inv = 1.0f - sa * c;
+            dst[i].r = sr * c + dst[i].r * inv;
+            dst[i].g = sg * c + dst[i].g * inv;
+            dst[i].b = sb * c + dst[i].b * inv;
+            dst[i].a = sa * c + dst[i].a * inv;
+        }
+    }
+}
+
 // Resolve premultiplied RGBA buffer over white paper and quantize to RGB8
 inline void resolve_over_white_rgb8(const PremulRGBA* __restrict src,
                                     uint8_t* __restrict out_rgb,

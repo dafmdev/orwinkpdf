@@ -1,8 +1,10 @@
 #pragma once
 
 #include "base.hpp"
+#include "cmap_tables.hpp"
 #include "pdf.hpp"
 #include "raster.hpp"
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -29,6 +31,12 @@ struct Font {
         Type3,
         Type0
     };
+
+    uint64_t uid = 0;
+    Font() noexcept {
+        static std::atomic<uint64_t> next_uid{1};
+        uid = next_uid.fetch_add(1, std::memory_order_relaxed);
+    }
 
     Kind kind = Kind::Standard14;
     std::string base_font;
@@ -58,6 +66,8 @@ struct Font {
     bool identity_cmap = false;
     bool utf16_cmap = false;
     bool two_byte_codes = false;
+    std::shared_ptr<const CMapTable> cmap;
+    std::string cid_ordering; // e.g. "Adobe-Japan1", "Adobe-GB1", "Adobe-CNS1", "Adobe-Korea1"
     std::unordered_map<uint32_t, uint32_t> cmap_to_cid;
     std::unordered_map<uint32_t, uint32_t> tounicode;
     bool cid_to_gid_identity = true;
@@ -92,6 +102,8 @@ struct Font {
         double nominal_width_x = 0.0;
         std::unordered_map<std::string, uint16_t> name_to_gid;
         std::unordered_map<uint16_t, uint16_t> cid_to_gid;
+        std::string encoding[256];
+        bool has_builtin_encoding = false;
         // Per-FD subrs & FontMatrix for CID-keyed CFF
         struct FdSub {
             Mat font_matrix{1.0, 0.0, 0.0, 1.0, 0.0, 0.0};

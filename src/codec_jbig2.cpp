@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <unordered_map>
 
 namespace orwink::codecs {
@@ -497,7 +498,8 @@ struct Jbig2Context {
         std::vector<uint8_t> gb;
         std::vector<uint8_t> gr;
     };
-    std::unordered_map<uint32_t, std::vector<Bitmap>> sym_dicts;
+    using SymPtr = std::shared_ptr<const Bitmap>;
+    std::unordered_map<uint32_t, std::vector<SymPtr>> sym_dicts;
     std::unordered_map<uint32_t, SavedSdCtx> sym_dict_ctxs;
     std::unordered_map<uint32_t, std::vector<Bitmap>> pat_dicts;
     std::unordered_map<uint32_t, Bitmap> aux_regions;
@@ -570,9 +572,11 @@ struct Jbig2Context {
                 striped = (str & 0x8000) != 0;
                 stripe_size = str & 0x7FFF;
                 if (pw > 0 && pw <= 65536) {
-                    int init_h = (ph == 0xFFFFFFFFu) ? 0 : std::min<int>(static_cast<int>(ph), 65536);
-                    page.alloc(static_cast<int>(pw), init_h, static_cast<uint8_t>(default_pixel));
-                    page_started = true;
+                    uint32_t init_h_u = (ph == 0xFFFFFFFFu) ? 0u : std::min<uint32_t>(ph, 65536u);
+                    if (static_cast<uint64_t>(pw) * init_h_u <= 64'000'000ULL) {
+                        page.alloc(static_cast<int>(pw), static_cast<int>(init_h_u), static_cast<uint8_t>(default_pixel));
+                        page_started = true;
+                    }
                 }
             } else if (seg_type == 50 && body.size() >= 4) { // End of Stripe
                 uint32_t end_y = r32(body.data());
@@ -720,17 +724,20 @@ struct Jbig2Context {
         uint32_t num_new_syms = r32(body.data() + pos); pos += 4;
         if (num_new_syms > 500000 || num_ex_syms > 500000) return;
 
-        // Collect input symbols and custom Huffman tables from referenced segments
-        std::vector<Bitmap> in_syms;
+        // Collect input symbols and custom Huffman tables from referenced segments (capped to defeat 2^30 jbig2_dobles!)
+        constexpr size_t MAX_JBIG2_SYMS = 500000;
+        std::vector<SymPtr> in_syms;
         std::vector<const JbHuffTable*> cust_list;
         for (uint32_t r : refs) {
             if (auto it = sym_dicts.find(r); it != sym_dicts.end()) {
-                for (const auto& s : it->second) in_syms.push_back(s);
+                if (in_syms.size() + it->second.size() > MAX_JBIG2_SYMS) return;
+                in_syms.insert(in_syms.end(), it->second.begin(), it->second.end());
             }
             if (auto it = custom_tables.find(r); it != custom_tables.end()) {
                 cust_list.push_back(&it->second);
             }
         }
+        if (in_syms.size() + num_new_syms > MAX_JBIG2_SYMS) return;
         size_t cust_idx = 0;
         auto pick_huff = [&](int sel, int t0, int t1) -> JbHuffTable {
             if (sel == 0) return make_std_huff(t0);
@@ -739,7 +746,7 @@ struct Jbig2Context {
             return make_std_huff(t0);
         };
 
-        std::vector<Bitmap> new_syms;
+        std::vector<SymPtr> new_syms;
         new_syms.reserve(num_new_syms);
 
         if (!huff) {
@@ -788,8 +795,8 @@ struct Jbig2Context {
                             int32_t rdx = 0, rdy = 0;
                             mq.decode_int(iardx, rdx);
                             mq.decode_int(iardy, rdy);
-                            const Bitmap& ref_bm = (sid < in_syms.size()) ? in_syms[sid]
-                                : ((sid - in_syms.size() < new_syms.size()) ? new_syms[sid - in_syms.size()] : sym);
+                            const Bitmap& ref_bm = (sid < in_syms.size()) ? *in_syms[sid]
+                                : ((sid - in_syms.size() < new_syms.size()) ? *new_syms[sid - in_syms.size()] : sym);
                             decode_refinement_mq(mq, sym, ref_bm, rdx, rdy, sd_rtmpl, false, rat, gr_ctx);
                         } else if (ref_inst > 1 && ref_inst <= 4096) {
                             // Aggregate symbol: mini text region with ref_inst instances
@@ -816,8 +823,8 @@ struct Jbig2Context {
                                     }
                                     if (adone >= ref_inst) continue;
                                     uint32_t sid = mq.decode_iaid(sd_iaid, sd_id_bits);
-                                    const Bitmap* g = (sid < in_syms.size()) ? &in_syms[sid]
-                                        : ((sid - in_syms.size() < new_syms.size()) ? &new_syms[sid - in_syms.size()] : nullptr);
+                                    const Bitmap* g = (sid < in_syms.size()) ? in_syms[sid].get()
+                                        : ((sid - in_syms.size() < new_syms.size()) ? new_syms[sid - in_syms.size()].get() : nullptr);
                                     int32_t ri = 0;
                                     mq.decode_int(iari, ri);
                                     Bitmap rbm;
@@ -842,12 +849,12 @@ struct Jbig2Context {
                             (void)iait;
                         }
                     }
-                    new_syms.push_back(std::move(sym));
+                    new_syms.push_back(std::make_shared<Bitmap>(std::move(sym)));
                     ++decoded;
                 }
             }
             // Export flags
-            std::vector<Bitmap> exported;
+            std::vector<SymPtr> exported;
             size_t total_syms = in_syms.size() + new_syms.size();
             size_t idx = 0;
             bool ex_flag = false;
@@ -857,7 +864,7 @@ struct Jbig2Context {
                 if (!mq.decode_int(iaex, run) || run < 0) break;
                 if (run == 0 && ex_guard > static_cast<int>(total_syms) + 64) break; // defeats jbig2_exporta_nada!
                 for (int32_t k = 0; k < run && idx < total_syms; ++k, ++idx) {
-                    if (ex_flag) {
+                    if (ex_flag && exported.size() < MAX_JBIG2_SYMS) {
                         exported.push_back(idx < in_syms.size() ? in_syms[idx] : new_syms[idx - in_syms.size()]);
                     }
                 }
@@ -920,8 +927,8 @@ struct Jbig2Context {
                             br.align_byte();
                             size_t boff = br.bit_pos / 8;
                             if (rsz > 0 && boff + static_cast<size_t>(rsz) <= body.size() - pos) {
-                                const Bitmap& ref_bm = (sid < in_syms.size()) ? in_syms[sid]
-                                    : ((sid - in_syms.size() < new_syms.size()) ? new_syms[sid - in_syms.size()] : sym);
+                                const Bitmap& ref_bm = (sid < in_syms.size()) ? *in_syms[sid]
+                                    : ((sid - in_syms.size() < new_syms.size()) ? *new_syms[sid - in_syms.size()] : sym);
                                 MqDecoder rmq;
                                 rmq.init(body.data() + pos + boff, static_cast<size_t>(rsz));
                                 decode_refinement_mq(rmq, sym, ref_bm, rdx, rdy, sd_rtmpl, false, rat, h_gr_ctx);
@@ -951,8 +958,8 @@ struct Jbig2Context {
                                     else { if (!br.decode_huff(t_ds, ds)) break; cur_s += ds; }
                                     if (adone >= ref_inst) continue;
                                     uint32_t sid = br.read_bits(id_bits);
-                                    const Bitmap* g = (static_cast<size_t>(sid) < in_syms.size()) ? &in_syms[sid]
-                                        : ((static_cast<size_t>(sid) - in_syms.size() < new_syms.size()) ? &new_syms[static_cast<size_t>(sid) - in_syms.size()] : nullptr);
+                                    const Bitmap* g = (static_cast<size_t>(sid) < in_syms.size()) ? in_syms[sid].get()
+                                        : ((static_cast<size_t>(sid) - in_syms.size() < new_syms.size()) ? new_syms[static_cast<size_t>(sid) - in_syms.size()].get() : nullptr);
                                     uint32_t ri = br.read_bits(1);
                                     Bitmap rbm;
                                     if (g && ri) {
@@ -962,8 +969,12 @@ struct Jbig2Context {
                                         br.decode_huff(t_rsize, rsz);
                                         br.align_byte();
                                         size_t boff = br.bit_pos / 8;
-                                        if (rsz > 0 && boff + static_cast<size_t>(rsz) <= body.size() - pos && g->w + rdw > 0 && g->h + rdh > 0) {
-                                            rbm.alloc(g->w + rdw, g->h + rdh, 0);
+                                        int64_t nw64 = static_cast<int64_t>(g->w) + rdw;
+                                        int64_t nh64 = static_cast<int64_t>(g->h) + rdh;
+                                        if (rsz > 0 && boff + static_cast<size_t>(rsz) <= body.size() - pos &&
+                                            nw64 > 0 && nh64 > 0 && nw64 <= 16384 && nh64 <= 16384 &&
+                                            nw64 * nh64 <= 16'000'000LL) {
+                                            rbm.alloc(static_cast<int>(nw64), static_cast<int>(nh64), 0);
                                             MqDecoder rmq;
                                             rmq.init(body.data() + pos + boff, static_cast<size_t>(rsz));
                                             decode_refinement_mq(rmq, rbm, *g, (rdw >> 1) + rdx, (rdh >> 1) + rdy, sd_rtmpl, false, rat, h_gr_ctx);
@@ -976,14 +987,15 @@ struct Jbig2Context {
                                 }
                             }
                         }
-                        new_syms.push_back(std::move(sym));
+                        new_syms.push_back(std::make_shared<Bitmap>(std::move(sym)));
                         ++decoded;
                     } else {
+                        if (symwidth < 0 || static_cast<int64_t>(totwidth) + symwidth > 16'000'000LL) break;
                         widths.push_back(symwidth);
                         totwidth += symwidth;
                     }
                 }
-                if (refagg || widths.empty()) continue;
+                if (refagg || widths.empty() || totwidth <= 0 || static_cast<uint64_t>(totwidth) * static_cast<uint64_t>(hcheight) > 128'000'000ULL) continue;
                 int32_t bmsize = 0;
                 if (!br.decode_huff(t_bmsz, bmsize)) break;
                 br.align_byte();
@@ -1023,14 +1035,14 @@ struct Jbig2Context {
                     for (int y = 0; y < hcheight; ++y)
                         for (int x = 0; x < w; ++x) s.set(x, y, collective.get(cx + x, y));
                     cx += w;
-                    new_syms.push_back(std::move(s));
+                    new_syms.push_back(std::make_shared<Bitmap>(std::move(s)));
                     ++decoded;
                 }
             }
 
             // Export flags (Table B.1)
             JbHuffTable t_ex = make_std_huff(1);
-            std::vector<Bitmap> exported;
+            std::vector<SymPtr> exported;
             size_t total_syms = in_syms.size() + new_syms.size();
             size_t idx = 0;
             bool ex_flag = false;
@@ -1040,7 +1052,7 @@ struct Jbig2Context {
                 if (!br.decode_huff(t_ex, run) || run < 0) break;
                 if (run == 0 && ex_guard > static_cast<int>(total_syms) + 64) break;
                 for (int32_t k = 0; k < run && idx < total_syms; ++k, ++idx) {
-                    if (ex_flag) {
+                    if (ex_flag && exported.size() < MAX_JBIG2_SYMS) {
                         exported.push_back(idx < in_syms.size() ? in_syms[idx] : new_syms[idx - in_syms.size()]);
                     }
                 }
@@ -1089,15 +1101,19 @@ struct Jbig2Context {
 
         std::vector<const Bitmap*> syms;
         std::vector<const JbHuffTable*> cust_list;
+        constexpr size_t MAX_TEXT_SYMS = 500000;
         for (uint32_t r : refs) {
             if (auto it = sym_dicts.find(r); it != sym_dicts.end()) {
-                for (const auto& s : it->second) syms.push_back(&s);
+                for (const auto& s : it->second) {
+                    if (syms.size() >= MAX_TEXT_SYMS) break;
+                    syms.push_back(s.get());
+                }
             }
             if (auto it = custom_tables.find(r); it != custom_tables.end()) {
                 cust_list.push_back(&it->second);
             }
         }
-        if (syms.empty()) return;
+        if (syms.empty() || static_cast<uint64_t>(rw) * static_cast<uint64_t>(rh) > 64'000'000ULL) return;
 
         Bitmap bm;
         bm.alloc(static_cast<int>(rw), static_cast<int>(rh), def_px);
@@ -1131,12 +1147,12 @@ struct Jbig2Context {
             uint8_t iardw[512]{}, iardh[512]{}, iardx[512]{}, iardy[512]{};
             std::vector<uint8_t> gr_ctx(1 << 13, 0);
             int id_bits = 0;
-            while ((1u << id_bits) < syms.size()) ++id_bits;
+            while (id_bits < 24 && (1u << id_bits) < syms.size()) ++id_bits;
             std::vector<uint8_t> iaid(static_cast<size_t>(1) << (id_bits + 1), 0);
 
             int32_t strip_t = 0;
             mq.decode_int(iadt, strip_t);
-            strip_t = -strip_t * strips;
+            strip_t = static_cast<int32_t>(std::clamp<int64_t>(-static_cast<int64_t>(strip_t) * strips, -1'000'000'000LL, 1'000'000'000LL));
             int32_t first_s = 0;
             uint32_t done = 0;
 

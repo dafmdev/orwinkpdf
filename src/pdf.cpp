@@ -92,14 +92,14 @@ bool Parser::parse_literal_string(PdfObj& out) {
             if (pos_ >= size_) break;
             uint8_t e = data_[pos_++];
             switch (e) {
-            case 'n': s.push_back('\n'); break;
-            case 'r': s.push_back('\r'); break;
-            case 't': s.push_back('\t'); break;
-            case 'b': s.push_back('\b'); break;
-            case 'f': s.push_back('\f'); break;
-            case '(': s.push_back('('); break;
-            case ')': s.push_back(')'); break;
-            case '\\': s.push_back('\\'); break;
+            case 'n': if (s.size() < MAX_STR) s.push_back('\n'); break;
+            case 'r': if (s.size() < MAX_STR) s.push_back('\r'); break;
+            case 't': if (s.size() < MAX_STR) s.push_back('\t'); break;
+            case 'b': if (s.size() < MAX_STR) s.push_back('\b'); break;
+            case 'f': if (s.size() < MAX_STR) s.push_back('\f'); break;
+            case '(': if (s.size() < MAX_STR) s.push_back('('); break;
+            case ')': if (s.size() < MAX_STR) s.push_back(')'); break;
+            case '\\': if (s.size() < MAX_STR) s.push_back('\\'); break;
             case '\r':
                 if (pos_ < size_ && data_[pos_] == '\n') ++pos_;
                 break;
@@ -111,9 +111,9 @@ bool Parser::parse_literal_string(PdfObj& out) {
                     for (int k = 0; k < 2 && pos_ < size_ && data_[pos_] >= '0' && data_[pos_] <= '7'; ++k) {
                         val = (val << 3) | (data_[pos_++] - '0');
                     }
-                    s.push_back(static_cast<char>(val & 0xFF));
+                    if (s.size() < MAX_STR) s.push_back(static_cast<char>(val & 0xFF));
                 } else {
-                    s.push_back(static_cast<char>(e));
+                    if (s.size() < MAX_STR) s.push_back(static_cast<char>(e));
                 }
                 break;
             }
@@ -210,7 +210,24 @@ bool Parser::parse_dict(PdfObj& out, int depth) {
             dict.emplace_back(std::move(key.sval), std::move(val));
         }
     }
-    out = PdfObj::make_dict(std::move(dict));
+    bool sorted = false;
+    if (dict.size() > 32) {
+        // Deduplicate (last value wins per ISO 32000-1 §7.3.7) and sort for O(log N) dict_get!
+        std::vector<size_t> idx(dict.size());
+        for (size_t i = 0; i < dict.size(); ++i) idx[i] = i;
+        std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) noexcept {
+            return dict[a].first < dict[b].first;
+        });
+        PdfDict out_d;
+        out_d.reserve(dict.size());
+        for (size_t i = 0; i < idx.size(); ++i) {
+            if (i + 1 < idx.size() && dict[idx[i]].first == dict[idx[i + 1]].first) continue;
+            out_d.push_back(std::move(dict[idx[i]]));
+        }
+        dict = std::move(out_d);
+        sorted = true;
+    }
+    out = PdfObj::make_dict(std::move(dict), sorted);
     return true;
 }
 
@@ -514,6 +531,7 @@ bool Document::parse_xref_at(size_t offset, PdfObj& out_trailer, std::unordered_
                 if (!out_trailer.dict_get(k)) {
                     if (const PdfObj* v = tr.dict_get(k)) {
                         out_trailer.dict->emplace_back(k, *v);
+                        out_trailer.dict_sorted = false;
                     }
                 }
             }
@@ -563,21 +581,64 @@ bool Document::parse_xref_table(size_t& pos, PdfObj& out_trailer, std::vector<in
         // Sanity check: each xref entry is ~20 bytes
         if (static_cast<uint64_t>(count) * 16ULL > sz) return false;
 
-        if (first + count > 0 && first + count <= XREF_VEC_LIMIT &&
-            static_cast<size_t>(first + count) > xref_vec_.size()) {
-            xref_vec_.resize(static_cast<size_t>(first + count));
+        if (first <= XREF_VEC_LIMIT && count <= XREF_VEC_LIMIT - first) {
+            int64_t end_id = first + count;
+            bool sparse_bomb = (end_id > 100'000 && static_cast<uint64_t>(end_id) > sz / 4ULL + 65536ULL);
+            if (!sparse_bomb && end_id > 0 && static_cast<size_t>(end_id) > xref_vec_.size()) {
+                xref_vec_.resize(static_cast<size_t>(end_id));
+            }
         }
 
+        size_t pos_cur = p.pos();
         for (int64_t i = 0; i < count; ++i) {
+            while (pos_cur < sz && d[pos_cur] <= ' ') ++pos_cur;
+            if (pos_cur + 18 > sz) return false;
+            // Fast 20-byte fixed-width xref entry parser (zero heap allocs!)
+            if (pos_cur + 18 <= sz && d[pos_cur + 10] == ' ' && d[pos_cur + 16] == ' ' &&
+                (d[pos_cur + 17] == 'n' || d[pos_cur + 17] == 'f')) {
+                uint64_t off_val = 0;
+                uint32_t gen_val = 0;
+                bool ok_digits = true;
+                for (int k = 0; k < 10; ++k) {
+                    uint8_t c = d[pos_cur + k];
+                    if (c < '0' || c > '9') { ok_digits = false; break; }
+                    off_val = off_val * 10 + static_cast<uint64_t>(c - '0');
+                }
+                if (ok_digits) {
+                    for (int k = 11; k < 16; ++k) {
+                        uint8_t c = d[pos_cur + k];
+                        if (c < '0' || c > '9') { ok_digits = false; break; }
+                        gen_val = gen_val * 10 + static_cast<uint32_t>(c - '0');
+                    }
+                }
+                if (ok_digits) {
+                    uint8_t flag_c = d[pos_cur + 17];
+                    pos_cur += 18;
+                    int obj_num = static_cast<int>(first + i);
+                    if (flag_c == 'n' && off_val > 0) {
+                        XRefEntry e;
+                        e.type = 1;
+                        e.field1 = off_val + pdf_start_;
+                        e.field2 = gen_val;
+                        xref_insert_if_absent(obj_num, e);
+                    } else if (flag_c == 'f') {
+                        if (deferred_free) deferred_free->push_back(obj_num);
+                        else { XRefEntry e; e.type = 0; xref_insert_if_absent(obj_num, e); }
+                    }
+                    continue;
+                }
+            }
+            // Fallback for non-standard spacing
+            p.set_pos(pos_cur);
             p.skip_ws();
-            if (p.pos() + 18 > sz) return false;
-            // Parse 10-digit offset, 5-digit gen, 'n'/'f'
+            if (p.pos() + 14 > sz) return false;
             PdfObj off_o, gen_o;
             if (!p.parse_obj(off_o) || !off_o.is_int() ||
                 !p.parse_obj(gen_o) || !gen_o.is_int()) {
                 return false;
             }
             std::string flag = p.parse_token();
+            pos_cur = p.pos();
             int obj_num = static_cast<int>(first + i);
             if (flag == "n" && off_o.ival > 0) {
                 XRefEntry e;
@@ -595,6 +656,7 @@ bool Document::parse_xref_table(size_t& pos, PdfObj& out_trailer, std::vector<in
                 }
             }
         }
+        p.set_pos(pos_cur);
     }
 }
 
@@ -602,7 +664,7 @@ bool Document::parse_xref_stream(size_t offset, PdfObj& out_trailer) {
     PdfObj obj = parse_indirect_at(offset, -1, -1, false);
     if (!obj.is_stream()) return false;
     const PdfStream& st = *obj.stream;
-    out_trailer = PdfObj::make_dict(st.dict);
+    out_trailer = PdfObj::make_dict(st.dict, st.dict_sorted);
 
     auto* w_obj = out_trailer.dict_get("W");
     if (!w_obj || !w_obj->is_array() || w_obj->arr->size() != 3) return false;
@@ -640,9 +702,13 @@ bool Document::parse_xref_stream(size_t offset, PdfObj& out_trailer) {
     // Pre-size flat xref_vec_ once to avoid repeated reallocations on 2M-object PDFs!
     int64_t max_obj = 0;
     for (auto [start, cnt] : ranges) {
-        if (start + cnt > max_obj) max_obj = start + cnt;
+        if (start >= 0 && cnt >= 0 && start <= XREF_VEC_LIMIT && cnt <= XREF_VEC_LIMIT - start) {
+            int64_t end_id = start + cnt;
+            if (end_id > max_obj) max_obj = end_id;
+        }
     }
-    if (max_obj > 0 && max_obj <= XREF_VEC_LIMIT && static_cast<size_t>(max_obj) > xref_vec_.size()) {
+    bool sparse_bomb = (max_obj > 100'000 && static_cast<uint64_t>(max_obj) > file_.size() / 2ULL + 65536ULL);
+    if (!sparse_bomb && max_obj > 0 && max_obj <= XREF_VEC_LIMIT && static_cast<size_t>(max_obj) > xref_vec_.size()) {
         xref_vec_.resize(static_cast<size_t>(max_obj));
     }
 
@@ -685,9 +751,13 @@ void Document::repair_scan_xrefs() {
             for (auto& [ek, ev] : *trailer_.dict) {
                 if (ek == k) { ev = v; replaced = true; break; }
             }
-            if (!replaced) trailer_.dict->emplace_back(k, v);
+            if (!replaced) {
+                trailer_.dict->emplace_back(k, v);
+                trailer_.dict_sorted = false;
+            }
         }
     };
+    bool no_more_endstream = false;
     for (size_t i = pdf_start_; i + 6 < scan_lim; ++i) {
         if (i == pdf_start_ || d[i - 1] == '\n' || d[i - 1] == '\r' || d[i - 1] == ' ') {
             if (d[i] >= '1' && d[i] <= '9') {
@@ -702,7 +772,7 @@ void Document::repair_scan_xrefs() {
                     e.field1 = i;
                     e.field2 = static_cast<uint32_t>(g_o.ival);
                     xref_set(onum, e);
-                    // Peek dict header for /Type /XRef or /Type /ObjStm (PDF 1.5+ recovery!)
+                    // Peek dict header for /Type /XRef, /Type /ObjStm, AND skip stream..endstream bodies!
                     p.skip_ws();
                     if (p.pos() + 1 < sz && d[p.pos()] == '<' && d[p.pos() + 1] == '<') {
                         PdfObj hdr;
@@ -712,6 +782,37 @@ void Document::repair_scan_xrefs() {
                                     merge_trailer_dict(hdr);
                                 } else if (tp->sval == "ObjStm" && found_objstms.size() < 4096) {
                                     found_objstms.push_back(onum);
+                                }
+                            }
+                            if (p.match_keyword("stream")) {
+                                size_t sp = p.pos();
+                                if (sp < sz && d[sp] == '\r') { ++sp; if (sp < sz && d[sp] == '\n') ++sp; }
+                                else if (sp < sz && d[sp] == '\n') { ++sp; }
+                                bool jumped = false;
+                                if (const PdfObj* lo = hdr.dict_get("Length"); lo && lo->is_int() && lo->ival >= 0) {
+                                    size_t end_pos = sp + static_cast<size_t>(lo->ival);
+                                    if (end_pos <= scan_lim) {
+                                        // Verify endstream nearby
+                                        size_t chk_lim = std::min(sz, end_pos + 32);
+                                        for (size_t k = end_pos; k + 9 <= chk_lim; ++k) {
+                                            if (std::memcmp(d + k, "endstream", 9) == 0) {
+                                                i = k + 8;
+                                                jumped = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!jumped && !no_more_endstream) {
+                                    // Linear scan to endstream (prevents false obj hits inside binary stream payloads!)
+                                    for (size_t k = sp; k + 9 <= scan_lim; ++k) {
+                                        if (d[k] == 'e' && std::memcmp(d + k, "endstream", 9) == 0) {
+                                            i = k + 8;
+                                            jumped = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!jumped) no_more_endstream = true;
                                 }
                             }
                         }
@@ -872,8 +973,22 @@ void Document::init_oc_properties() {
 bool Document::is_ocg_visible(const PdfObj& oc_obj) {
     if (oc_obj.is_null()) return true;
     int ref_num = oc_obj.is_ref() ? oc_obj.refval.num : -1;
+    if (ref_num > 0) {
+        uintptr_t rkey = (static_cast<uintptr_t>(ref_num) << 1) | 1ULL;
+        if (auto it = ocg_vis_cache_.find(rkey); it != ocg_vis_cache_.end()) return it->second;
+    }
     PdfObj resolved = resolve(oc_obj);
     if (!resolved.is_dict()) return true;
+    uintptr_t ckey = (ref_num > 0)
+        ? ((static_cast<uintptr_t>(ref_num) << 1) | 1ULL)
+        : (reinterpret_cast<uintptr_t>(resolved.dict.get()) & ~uintptr_t(1));
+    if (ckey != 0) {
+        if (auto it = ocg_vis_cache_.find(ckey); it != ocg_vis_cache_.end()) return it->second;
+    }
+    auto store_ocg = [&](bool v) -> bool {
+        if (ckey != 0 && ocg_vis_cache_.size() < 4096) ocg_vis_cache_[ckey] = v;
+        return v;
+    };
 
     PdfObj typ = dict_get_resolved(resolved, "Type");
     if (typ.is_name() && typ.sval == "OCMD") {
@@ -917,7 +1032,7 @@ bool Document::is_ocg_visible(const PdfObj& oc_obj) {
                     return std::nullopt;
                 };
                 auto res = eval_ve(ve, 0);
-                if (res.has_value()) return *res;
+                if (res.has_value()) return store_ocg(*res);
             }
         }
         // Optional Content Membership Dictionary
@@ -1042,6 +1157,7 @@ PdfObj Document::parse_indirect_at(size_t offset, int expected_num, int expected
 
         auto st = std::make_shared<PdfStream>();
         st->dict = std::move(*val.dict);
+        st->dict_sorted = val.dict_sorted;
         st->file_offset = stream_start;
         st->raw_length = stream_len;
         st->obj_num = obj_num;
@@ -1147,8 +1263,8 @@ PdfObj Document::get_object(int obj_num, int gen_num) {
 
     resolving_.erase(obj_num);
 
-    // Cache small non-stream objects (keeps RAM bounded on huge docs)
-    if (!result.is_null() && !result.is_stream()) {
+    // Cache resolved objects including stream metadata/dicts (zero-copy mmap offsets, fixing fuentes_miles!)
+    if (!result.is_null() && (!result.is_stream() || !result.stream->has_owned)) {
         if (obj_cache_.size() >= MAX_OBJ_CACHE) {
             obj_cache_.clear();
         }
@@ -1202,9 +1318,11 @@ DecodedStream Document::decode_stream(const PdfStream& st, bool stop_at_image_co
     std::vector<uint8_t> tmp;
     std::span<const uint8_t> raw = raw_stream_view(st, tmp);
 
-    PdfObj dict_wrapper = PdfObj::make_dict(st.dict);
+    PdfObj dict_wrapper = PdfObj::make_dict(st.dict, st.dict_sorted);
     PdfObj flt = dict_get_resolved(dict_wrapper, "Filter");
+    if (flt.is_null()) flt = dict_get_resolved(dict_wrapper, "F");
     PdfObj parms = dict_get_resolved(dict_wrapper, "DecodeParms");
+    if (parms.is_null()) parms = dict_get_resolved(dict_wrapper, "DP");
 
     std::vector<std::string> flt_names;
     std::vector<PdfObj> flt_parms;
@@ -1213,7 +1331,8 @@ DecodedStream Document::decode_stream(const PdfStream& st, bool stop_at_image_co
         flt_names.push_back(flt.sval);
         flt_parms.push_back(parms);
     } else if (flt.is_array()) {
-        for (size_t i = 0; i < flt.arr->size(); ++i) {
+        size_t flim = std::min<size_t>(flt.arr->size(), 64);
+        for (size_t i = 0; i < flim; ++i) {
             PdfObj fn = resolve((*flt.arr)[i]);
             if (fn.is_name()) {
                 flt_names.push_back(fn.sval);
@@ -1353,13 +1472,15 @@ bool Document::parse_page_dict_bytes(const uint8_t* buf, size_t sz, size_t p, Fa
         size_t s = p;
         if (buf[p] == '+' || buf[p] == '-') { neg = (buf[p] == '-'); ++p; }
         if (p >= sz || buf[p] < '0' || buf[p] > '9') { p = s; return false; }
-        int64_t acc = 0;
+        uint64_t acc = 0;
         while (p < sz && buf[p] >= '0' && buf[p] <= '9') {
-            acc = acc * 10 + (buf[p] - '0');
+            if (acc > static_cast<uint64_t>(INT64_MAX / 10)) { p = s; return false; }
+            acc = acc * 10ULL + static_cast<uint64_t>(buf[p] - '0');
             ++p;
         }
         if (p < sz && !is_delim(buf[p])) { p = s; return false; }
-        val = neg ? -acc : acc;
+        if (acc > static_cast<uint64_t>(INT64_MAX)) { p = s; return false; }
+        val = neg ? -static_cast<int64_t>(acc) : static_cast<int64_t>(acc);
         return true;
     };
     auto read_name = [&]() noexcept -> std::string_view {
@@ -1603,7 +1724,7 @@ void Document::build_compact_page_index() {
                     ce.count = 0;
                 } else if (fn.has_inherited) {
                     ce.count = -2; // Intermediate /Pages with inherited attrs -> load full PdfObj
-                } else if (fn.count > 0 && !fn.kids.empty() && fn.kids.size() <= 2) {
+                } else if (fn.count > 0 && fn.count <= 10'000'000 && !fn.kids.empty() && fn.kids.size() <= 2) {
                     ce.count = static_cast<int32_t>(fn.count);
                     ce.kid0 = fn.kids[0];
                     ce.kid1 = (fn.kids.size() == 2) ? fn.kids[1] : 0;

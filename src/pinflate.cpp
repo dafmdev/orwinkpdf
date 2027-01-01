@@ -658,7 +658,8 @@ inline void update_window(uint8_t win[32768], std::span<const uint8_t> bytes) no
 bool inflate_parallel_streaming(
     std::span<const uint8_t> in,
     const std::function<bool(std::span<const uint8_t> chunk, size_t comp_consumed)>& on_chunk,
-    size_t window_comp_bytes) {
+    size_t window_comp_bytes,
+    size_t max_total_out) {
     if (in.size() < 6) return false;
 
     // Parse 2-byte zlib header (or fall back to raw deflate)
@@ -739,7 +740,7 @@ bool inflate_parallel_streaming(
         const size_t nchunks = splits.size() - 1;
 
         // Step 2: Parallel speculative DEFLATE decode! (reuses results[s] capacity across windows!)
-        const size_t max_chunk_out = 256ULL * 1024 * 1024;
+        const size_t max_chunk_out = std::min<size_t>(256ULL * 1024 * 1024, max_total_out);
         ThreadPool::global().parallel_for(nchunks, [&](size_t s) {
             const uint8_t* kw = (s == 0) ? sliding_win : nullptr;
             decode_chunk(in.data(), in.size(), splits[s], splits[s + 1], kw, max_chunk_out, results[s]);
@@ -797,7 +798,7 @@ bool decode_flate_parallel(std::span<const uint8_t> in, std::vector<uint8_t>& ou
         if (out.size() + chunk.size() > max_out) { overflow = true; return false; }
         out.insert(out.end(), chunk.begin(), chunk.end());
         return true;
-    }, 16ULL * 1024 * 1024);
+    }, 16ULL * 1024 * 1024, max_out);
     if (overflow) return false;
     if (!ok) {
         // Safe serial fallback on unusual/truncated streams

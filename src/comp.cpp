@@ -193,36 +193,40 @@ void composite_solid(Surface& surf, const raster::CoverageMask& cov, RGBA src,
     if (fast_normal) {
         PremulRGBA ps = PremulRGBA::from_straight(src);
         int span = x1 - x0;
-        for (int y = y0; y < y1; ++y) {
+        int rows = y1 - y0;
+        auto run_row = [&](size_t r) {
+            int y = y0 + static_cast<int>(r);
             PremulRGBA* dst_row = surf.pixels.data() + static_cast<size_t>(y) * surf.width + x0;
             const float* cov_row = cov.cov.data() + static_cast<size_t>(y - cov.y0) * cw + (x0 - cov.x0);
             simd::blend_solid_over_span(dst_row, cov_row, span, ps);
+        };
+        if (static_cast<int64_t>(span) * rows >= 65536 && rows >= 16) {
+            ThreadPool::global().parallel_for(static_cast<size_t>(rows), run_row);
+        } else {
+            for (int r = 0; r < rows; ++r) run_row(static_cast<size_t>(r));
         }
         return;
     }
 
-    const float* clip_m = (clip.has_mask && clip.mask) ? clip.mask->data() : nullptr;
-    const float* sm_m = (smask && smask->width == surf.width && smask->height == surf.height)
-                        ? smask->alpha.data() : nullptr;
-
-    for (int y = y0; y < y1; ++y) {
+    const bool has_clip_m = (clip.has_mask && clip.mask != nullptr);
+    const int rows = y1 - y0;
+    auto run_row = [&](size_t r) {
+        int y = y0 + static_cast<int>(r);
         size_t row_off = static_cast<size_t>(y) * surf.width;
         const float* cov_row = cov.cov.data() + static_cast<size_t>(y - cov.y0) * cw;
         for (int x = x0; x < x1; ++x) {
             float c = cov_row[x - cov.x0];
             if (c <= 0.0f) continue;
+            if (has_clip_m) {
+                c *= clip.mask_at(x, y);
+                if (c <= 0.0f) continue;
+            }
+            if (smask) {
+                c *= smask->at(x, y);
+                if (c <= 0.0f) continue;
+            }
             size_t idx = row_off + x;
-            if (clip_m) {
-                c *= clip_m[idx];
-                if (c <= 0.0f) continue;
-            }
-            if (sm_m) {
-                c *= sm_m[idx];
-                if (c <= 0.0f) continue;
-            }
             if (surf.knockout && !surf.init_backdrop.empty()) {
-                // Knockout (ISO 32000 §11.4.6): blend against group's initial backdrop, then interpolate by shape c
-                // Even if src.a == 0, shape c > 0 knocks out prior objects to reveal initial backdrop!
                 PremulRGBA b = surf.init_backdrop[idx];
                 PremulRGBA blended = (src.a > 0.0f) ? blend_pixel(b, src, 1.0f, bm) : b;
                 float inv = 1.0f - c;
@@ -244,6 +248,11 @@ void composite_solid(Surface& surf, const raster::CoverageMask& cov, RGBA src,
                 }
             }
         }
+    };
+    if (static_cast<int64_t>(x1 - x0) * rows >= 65536 && rows >= 16) {
+        ThreadPool::global().parallel_for(static_cast<size_t>(rows), run_row);
+    } else {
+        for (int r = 0; r < rows; ++r) run_row(static_cast<size_t>(r));
     }
 }
 
@@ -263,9 +272,7 @@ void composite_paint(Surface& surf, const raster::CoverageMask& cov,
     if (x0 >= x1 || y0 >= y1) return;
 
     const int cw = cov.width();
-    const float* clip_m = (clip.has_mask && clip.mask) ? clip.mask->data() : nullptr;
-    const float* sm_m = (smask && smask->width == surf.width && smask->height == surf.height)
-                        ? smask->alpha.data() : nullptr;
+    const bool has_clip_m = (clip.has_mask && clip.mask != nullptr);
 
     for (int y = y0; y < y1; ++y) {
         size_t row_off = static_cast<size_t>(y) * surf.width;
@@ -273,15 +280,15 @@ void composite_paint(Surface& surf, const raster::CoverageMask& cov,
         for (int x = x0; x < x1; ++x) {
             float c = cov_row[x - cov.x0];
             if (c <= 0.0f) continue;
+            if (has_clip_m) {
+                c *= clip.mask_at(x, y);
+                if (c <= 0.0f) continue;
+            }
+            if (smask) {
+                c *= smask->at(x, y);
+                if (c <= 0.0f) continue;
+            }
             size_t idx = row_off + x;
-            if (clip_m) {
-                c *= clip_m[idx];
-                if (c <= 0.0f) continue;
-            }
-            if (sm_m) {
-                c *= sm_m[idx];
-                if (c <= 0.0f) continue;
-            }
             RGBA src = paint_fn(x, y);
             if (src.a <= 0.0f && !surf.knockout) continue;
             if (surf.knockout && !surf.init_backdrop.empty()) {
@@ -310,40 +317,59 @@ void composite_paint(Surface& surf, const raster::CoverageMask& cov,
 }
 
 void composite_group(Surface& parent, const Surface& group, float group_alpha,
-                     BlendMode bm, const ClipState& clip, const SoftMask* smask) {
+                     BlendMode bm, const ClipState& clip, const SoftMask* smask,
+                     int dst_ox, int dst_oy) {
     if (clip.empty || (group_alpha <= 0.0f && !parent.knockout)) return;
-    int x0 = std::clamp(static_cast<int>(std::floor(clip.bbox.x0)), 0, parent.width);
-    int y0 = std::clamp(static_cast<int>(std::floor(clip.bbox.y0)), 0, parent.height);
-    int x1 = std::clamp(static_cast<int>(std::ceil(clip.bbox.x1)), 0, parent.width);
-    int y1 = std::clamp(static_cast<int>(std::ceil(clip.bbox.y1)), 0, parent.height);
+    int x0 = std::clamp(std::max(dst_ox, static_cast<int>(std::floor(clip.bbox.x0))), 0, parent.width);
+    int y0 = std::clamp(std::max(dst_oy, static_cast<int>(std::floor(clip.bbox.y0))), 0, parent.height);
+    int x1 = std::clamp(std::min(dst_ox + group.width, static_cast<int>(std::ceil(clip.bbox.x1))), 0, parent.width);
+    int y1 = std::clamp(std::min(dst_oy + group.height, static_cast<int>(std::ceil(clip.bbox.y1))), 0, parent.height);
     if (x0 >= x1 || y0 >= y1) return;
 
-    const float* clip_m = (clip.has_mask && clip.mask) ? clip.mask->data() : nullptr;
-    const float* sm_m = (smask && smask->width == parent.width && smask->height == parent.height)
-                        ? smask->alpha.data() : nullptr;
+    const bool has_clip_m = (clip.has_mask && clip.mask != nullptr);
     const bool parent_ko = (parent.knockout && !parent.init_backdrop.empty());
+    const bool fast_iso_normal = (group.isolated && bm == BlendMode::Normal && !has_clip_m && !smask &&
+                                  !parent_ko && parent.shape.empty() && parent.galpha.empty());
+    const int rows = y1 - y0;
+    const int span = x1 - x0;
 
-    for (int y = y0; y < y1; ++y) {
+    if (fast_iso_normal) {
+        auto run_row = [&](size_t r) {
+            int y = y0 + static_cast<int>(r);
+            PremulRGBA* dst_row = parent.pixels.data() + static_cast<size_t>(y) * parent.width + x0;
+            const PremulRGBA* src_row = group.pixels.data() + static_cast<size_t>(y - dst_oy) * group.width + (x0 - dst_ox);
+            simd::blend_premul_over_span(dst_row, src_row, span, group_alpha);
+        };
+        if (static_cast<int64_t>(span) * rows >= 65536 && rows >= 16) {
+            ThreadPool::global().parallel_for(static_cast<size_t>(rows), run_row);
+        } else {
+            for (int r = 0; r < rows; ++r) run_row(static_cast<size_t>(r));
+        }
+        return;
+    }
+
+    auto run_row = [&](size_t r) {
+        int y = y0 + static_cast<int>(r);
         size_t row_off = static_cast<size_t>(y) * parent.width;
+        size_t grow_off = static_cast<size_t>(y - dst_oy) * group.width;
         for (int x = x0; x < x1; ++x) {
             size_t idx = row_off + x;
+            size_t gidx = grow_off + (x - dst_ox);
             float mask_c = 1.0f;
-            if (clip_m) mask_c *= clip_m[idx];
-            if (sm_m) mask_c *= sm_m[idx];
+            if (has_clip_m) mask_c *= clip.mask_at(x, y);
+            if (smask) mask_c *= smask->at(x, y);
             if (mask_c <= 0.0f) continue;
 
             float factor = group_alpha * mask_c;
-            PremulRGBA gp = group.pixels[idx];
+            PremulRGBA gp = group.pixels[gidx];
             PremulRGBA& dst_px = parent.pixels[idx];
             PremulRGBA eff_bg = parent_ko ? parent.init_backdrop[idx] : dst_px;
-            float gshape = !group.shape.empty() ? clamp01(group.shape[idx]) : clamp01(gp.a);
+            float gshape = !group.shape.empty() ? clamp01(group.shape[gidx]) : clamp01(gp.a);
 
             if (!group.isolated && !group.init_backdrop.empty()) {
-                PremulRGBA b0 = group.init_backdrop[idx];
-                float ag = !group.galpha.empty() ? clamp01(group.galpha[idx]) : gshape;
+                PremulRGBA b0 = group.init_backdrop[gidx];
+                float ag = !group.galpha.empty() ? clamp01(group.galpha[gidx]) : gshape;
                 if (gshape <= 1e-6f && ag <= 1e-6f && gp.r == b0.r && gp.g == b0.g && gp.b == b0.b && gp.a == b0.a) continue;
-                // ISO 32000-1 §11.4.4 Non-Isolated group backdrop removal:
-                // C_g = C_n + (C_n - C_0) * (a_0 / a_g - a_0)
                 PremulRGBA res;
                 if (bm == BlendMode::Normal && !parent_ko) {
                     float f = factor;
@@ -414,6 +440,11 @@ void composite_group(Surface& parent, const Surface& group, float group_alpha,
                 }
             }
         }
+    };
+    if (static_cast<int64_t>(span) * rows >= 32768 && rows >= 16) {
+        ThreadPool::global().parallel_for(static_cast<size_t>(rows), run_row);
+    } else {
+        for (int r = 0; r < rows; ++r) run_row(static_cast<size_t>(r));
     }
 }
 
@@ -444,37 +475,49 @@ void clip_intersect(ClipState& clip, const raster::CoverageMask& cov, int dev_w,
         if (c < 0.9999f) { all_one = false; break; }
     }
     clip.bbox = nb;
-    if (all_one && !clip.has_mask) {
+    if (all_one) {
         return;
     }
 
-    // In-place copy-on-write per-pixel mask with tight non-zero bbox shrinking!
+    // Cropped per-pixel mask sized ONLY to the tight intersection bbox [x0..x1, y0..y1) — zero 64 MB 4K allocs!
     int x0 = std::clamp(static_cast<int>(std::floor(nb.x0)), 0, dev_w);
     int y0 = std::clamp(static_cast<int>(std::floor(nb.y0)), 0, dev_h);
     int x1 = std::clamp(static_cast<int>(std::ceil(nb.x1)), 0, dev_w);
     int y1 = std::clamp(static_cast<int>(std::ceil(nb.y1)), 0, dev_h);
+    if (x0 >= x1 || y0 >= y1) {
+        clip.empty = true;
+        clip.bbox = Rect::empty();
+        clip.has_mask = false;
+        clip.mask.reset();
+        return;
+    }
 
     const int cw = cov.width();
+    const int nw = x1 - x0;
+    const int nh = y1 - y0;
     bool in_place = (clip.has_mask && clip.mask && clip.mask.use_count() == 1 &&
-                     clip.mask->size() == static_cast<size_t>(dev_w) * dev_h);
+                     x0 >= clip.mask_x0 && y0 >= clip.mask_y0 &&
+                     x1 <= clip.mask_x0 + clip.mask_w && y1 <= clip.mask_y0 + clip.mask_h &&
+                     clip.mask_w == nw && clip.mask_h == nh && clip.mask_x0 == x0 && clip.mask_y0 == y0);
+
     std::shared_ptr<std::vector<float>> next_mask;
     if (in_place) {
         next_mask = clip.mask;
     } else {
-        next_mask = std::make_shared<std::vector<float>>(static_cast<size_t>(dev_w) * dev_h, 0.0f);
+        next_mask = std::make_shared<std::vector<float>>(static_cast<size_t>(nw) * nh, 0.0f);
     }
 
-    const float* prev_m = (clip.has_mask && clip.mask) ? clip.mask->data() : nullptr;
     float* dst_m = next_mask->data();
+    const bool had_prev = (clip.has_mask && clip.mask != nullptr);
 
-    int nx0 = dev_w, ny0 = dev_h, nx1 = 0, ny1 = 0;
+    int nx0 = x1, ny0 = y1, nx1 = x0, ny1 = y0;
     for (int y = y0; y < y1; ++y) {
-        size_t dst_row = static_cast<size_t>(y) * dev_w;
+        size_t dst_row = static_cast<size_t>(y - y0) * nw;
         const float* cov_row = cov.cov.data() + static_cast<size_t>(y - cov.y0) * cw;
         for (int x = x0; x < x1; ++x) {
             float c = cov_row[x - cov.x0];
-            if (prev_m) c = std::min(c, prev_m[dst_row + x]); // region intersection, not alpha multiplication!
-            dst_m[dst_row + x] = c;
+            if (had_prev) c = std::min(c, clip.mask_at(x, y));
+            dst_m[dst_row + (x - x0)] = c;
             if (c > 0.0f) {
                 if (x < nx0) nx0 = x;
                 if (x + 1 > nx1) nx1 = x + 1;
@@ -492,6 +535,10 @@ void clip_intersect(ClipState& clip, const raster::CoverageMask& cov, int dev_w,
         clip.bbox = {static_cast<double>(nx0), static_cast<double>(ny0),
                      static_cast<double>(nx1), static_cast<double>(ny1)};
         clip.has_mask = true;
+        clip.mask_x0 = x0;
+        clip.mask_y0 = y0;
+        clip.mask_w = nw;
+        clip.mask_h = nh;
         clip.mask = std::move(next_mask);
     }
 }

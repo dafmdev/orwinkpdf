@@ -35,6 +35,8 @@ struct SysFace {
     uint32_t loca_off = 0, loca_len = 0;
     uint32_t hmtx_off = 0, hmtx_len = 0;
     uint32_t cmap_off = 0, cmap_len = 0;
+    uint32_t fmt4_off = 0;
+    uint32_t fmt12_off = 0;
     uint32_t gsub_off = 0, gsub_len = 0;
 
     std::string ps_name;
@@ -45,8 +47,8 @@ struct SysFace {
     bool is_serif = false;
     bool valid = false;
 
-    std::unordered_map<uint32_t, uint16_t> unicode_to_gid;
-    std::unordered_map<uint16_t, uint16_t> vert_subst; // GSUB vert/vrt2 gid -> vgid
+    mutable bool vert_parsed = false;
+    mutable std::unordered_map<uint16_t, uint16_t> vert_subst; // GSUB vert/vrt2 gid -> vgid (parsed lazily!)
 
     bool parse_at(uint32_t sfnt_off) {
         if (static_cast<uint64_t>(sfnt_off) + 12ULL > file_size) return false;
@@ -133,16 +135,16 @@ struct SysFace {
             }
         }
 
-        // Parse Unicode cmap (prefer format 12, then format 4)
-        parse_cmap();
-        if (gsub_len >= 10) parse_gsub_vert();
-        valid = !unicode_to_gid.empty();
+        // Index Unicode cmap subtable offsets (zero-alloc O(log N) lookup directly in mmap!)
+        parse_cmap_offsets();
+        valid = (fmt4_off > 0 || fmt12_off > 0);
         return valid;
     }
 
-    void parse_cmap() {
+    void parse_cmap_offsets() {
         uint16_t nsub = u16be(base + cmap_off + 2);
-        uint32_t fmt4_off = 0, fmt12_off = 0;
+        fmt4_off = 0;
+        fmt12_off = 0;
         for (uint16_t i = 0; i < nsub && 4ULL + (i + 1) * 8ULL <= cmap_len; ++i) {
             const uint8_t* rec = base + cmap_off + 4 + i * 8;
             uint16_t plat = u16be(rec);
@@ -155,7 +157,36 @@ struct SysFace {
             if (fmt == 12 && fmt12_off == 0) fmt12_off = sub_off;
             else if (fmt == 4 && fmt4_off == 0) fmt4_off = sub_off;
         }
-        if (fmt4_off > 0 && static_cast<uint64_t>(fmt4_off) + 14ULL <= cmap_len) {
+    }
+
+    uint16_t lookup_gid(uint32_t cp) const noexcept {
+        // Format 12: binary search over sorted (startCharCode, endCharCode, startGlyphID) 12-byte groups
+        if (fmt12_off > 0 && static_cast<uint64_t>(fmt12_off) + 16ULL <= cmap_len) {
+            const uint8_t* p = base + cmap_off + fmt12_off;
+            size_t avail = cmap_len - fmt12_off;
+            uint32_t ngroups = u32be(p + 12);
+            uint32_t max_g = static_cast<uint32_t>((avail - 16) / 12);
+            if (ngroups > max_g) ngroups = max_g;
+            uint32_t lo = 0, hi = ngroups;
+            while (lo < hi) {
+                uint32_t mid = lo + ((hi - lo) >> 1);
+                const uint8_t* gr = p + 16 + static_cast<size_t>(mid) * 12;
+                uint32_t ec = u32be(gr + 4);
+                if (ec < cp) {
+                    lo = mid + 1;
+                } else {
+                    uint32_t sc = u32be(gr);
+                    if (cp < sc) {
+                        hi = mid;
+                    } else {
+                        uint32_t gid = u32be(gr + 8) + (cp - sc);
+                        return (gid > 0 && gid < static_cast<uint32_t>(num_glyphs)) ? static_cast<uint16_t>(gid) : 0;
+                    }
+                }
+            }
+        }
+        // Format 4 (BMP): binary search over sorted endCode[segCount]
+        if (cp <= 0xFFFFu && fmt4_off > 0 && static_cast<uint64_t>(fmt4_off) + 14ULL <= cmap_len) {
             const uint8_t* p = base + cmap_off + fmt4_off;
             size_t avail = cmap_len - fmt4_off;
             uint16_t seg_x2 = u16be(p + 6);
@@ -164,54 +195,44 @@ struct SysFace {
             size_t start_off = end_off + seg_x2 + 2;
             size_t delta_off = start_off + seg_x2;
             size_t range_off = delta_off + seg_x2;
-            if (range_off + seg_x2 <= avail) {
-                for (uint16_t s = 0; s < segs; ++s) {
-                    uint16_t ec = u16be(p + end_off + s * 2);
-                    uint16_t sc = u16be(p + start_off + s * 2);
-                    int16_t delta = s16be(p + delta_off + s * 2);
-                    uint16_t ro = u16be(p + range_off + s * 2);
-                    if (sc == 0xFFFF && ec == 0xFFFF) break;
-                    for (uint32_t c = sc; c <= ec; ++c) {
+            if (segs > 0 && range_off + seg_x2 <= avail) {
+                uint16_t c16 = static_cast<uint16_t>(cp);
+                uint32_t lo = 0, hi = segs;
+                while (lo < hi) {
+                    uint32_t mid = lo + ((hi - lo) >> 1);
+                    uint16_t ec = u16be(p + end_off + mid * 2);
+                    if (ec < c16) lo = mid + 1;
+                    else hi = mid;
+                }
+                if (lo < segs) {
+                    uint16_t sc = u16be(p + start_off + lo * 2);
+                    uint16_t ec = u16be(p + end_off + lo * 2);
+                    if (c16 >= sc && c16 <= ec && !(sc == 0xFFFFu && ec == 0xFFFFu)) {
+                        int16_t delta = s16be(p + delta_off + lo * 2);
+                        uint16_t ro = u16be(p + range_off + lo * 2);
                         uint16_t gid = 0;
                         if (ro == 0) {
-                            gid = static_cast<uint16_t>((c + delta) & 0xFFFFu);
+                            gid = static_cast<uint16_t>((c16 + delta) & 0xFFFFu);
                         } else {
-                            size_t goff = range_off + s * 2 + ro + (c - sc) * 2;
+                            size_t goff = range_off + lo * 2 + ro + static_cast<size_t>(c16 - sc) * 2;
                             if (goff + 2 <= avail) {
                                 gid = u16be(p + goff);
                                 if (gid != 0) gid = static_cast<uint16_t>((gid + delta) & 0xFFFFu);
                             }
                         }
-                        if (gid != 0 && gid < num_glyphs) unicode_to_gid.emplace(c, gid);
+                        return (gid > 0 && gid < num_glyphs) ? gid : 0;
                     }
                 }
             }
         }
-        if (fmt12_off > 0 && static_cast<uint64_t>(fmt12_off) + 16ULL <= cmap_len) {
-            const uint8_t* p = base + cmap_off + fmt12_off;
-            size_t avail = cmap_len - fmt12_off;
-            uint32_t ngroups = u32be(p + 12);
-            size_t max_g = (avail - 16) / 12;
-            ngroups = static_cast<uint32_t>(std::min<uint64_t>(ngroups, max_g));
-            for (uint32_t g = 0; g < ngroups; ++g) {
-                const uint8_t* gr = p + 16 + static_cast<size_t>(g) * 12;
-                uint32_t sc = u32be(gr);
-                uint32_t ec = u32be(gr + 4);
-                uint32_t sg = u32be(gr + 8);
-                if (ec < sc || ec - sc > 65536u) continue;
-                for (uint32_t c = sc; c <= ec; ++c) {
-                    uint32_t gid = sg + (c - sc);
-                    if (gid > 0 && gid < static_cast<uint32_t>(num_glyphs)) {
-                        unicode_to_gid[c] = static_cast<uint16_t>(gid);
-                    }
-                    if (c == 0xFFFFFFFFu) break;
-                }
-            }
-        }
+        return 0;
     }
 
-    // Parse OpenType GSUB vert/vrt2 single-substitution lookups for vertical CJK punctuation
-    void parse_gsub_vert() {
+    // Parse OpenType GSUB vert/vrt2 single-substitution lookups lazily for vertical CJK punctuation
+    void ensure_gsub_vert() const {
+        if (vert_parsed) return;
+        vert_parsed = true;
+        if (gsub_len < 10) return;
         const uint8_t* g = base + gsub_off;
         uint16_t feat_off = u16be(g + 6);
         uint16_t lkp_off = u16be(g + 8);
@@ -544,7 +565,6 @@ struct SystemFontManager {
                 "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
                 "/usr/share/fonts/truetype/liberation2/LiberationSans-Italic.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
-                "/usr/share/fonts/truetype/ubuntu/Ubuntu-RI.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
             }, false, true);
             break;
@@ -555,7 +575,6 @@ struct SystemFontManager {
                 "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf",
                 "/usr/share/fonts/truetype/liberation2/LiberationSans-BoldItalic.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
-                "/usr/share/fonts/truetype/ubuntu/Ubuntu-BI.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
             }, true, true);
             break;
@@ -654,9 +673,49 @@ struct SystemFontManager {
             }, false, false);
             break;
         case FontRole::CjkSC:
+            f = pick_face_from_paths({
+                "/System/Library/Fonts/PingFang.ttc",
+                "/System/Library/Fonts/STHeiti Light.ttc",
+                "/System/Library/Fonts/Supplemental/Songti.ttc",
+                "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+            }, false, false, "SC");
+            break;
         case FontRole::CjkTC:
+            f = pick_face_from_paths({
+                "/System/Library/Fonts/PingFang.ttc",
+                "/System/Library/Fonts/Supplemental/Songti.ttc",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+            }, false, false, "TC");
+            break;
         case FontRole::CjkJP:
+            f = pick_face_from_paths({
+                "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+                "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                "/System/Library/Fonts/PingFang.ttc",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                "/System/Library/Fonts/AquaKana.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+            }, false, false, "JP");
+            break;
         case FontRole::CjkKR:
+            f = pick_face_from_paths({
+                "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                "/System/Library/Fonts/PingFang.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+            }, false, false, "KR");
+            break;
         case FontRole::FallbackUnicode:
             f = pick_face_from_paths({
                 "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
@@ -724,7 +783,8 @@ struct SystemFontManager {
         if (has("symbol")) return FontRole::Symbol;
         if (has("batang") || has("gulim") || has("dotum") || has("malgun") || has("nanum") || has("gothicneo")) return FontRole::CjkKR;
         if (has("hiragino") || has("meiryo") || has("msmincho") || has("msgothic") || has("kozmin") || has("kozgop")) return FontRole::CjkJP;
-        if (has("mingliu") || has("pmingliu") || has("dfkai") || has("pingfangtc")) return FontRole::CjkTC;
+        if (has("mingliu") || has("pmingliu") || has("dfkai") || has("biaukai") || has("huatian") ||
+            has("dlclishu") || has("dlcyen") || has("dlchay") || has("kaiu") || has("pingfangtc")) return FontRole::CjkTC;
         if (has("song") || has("simsun") || has("simhei") || has("heiti") || has("kaiti") || has("yahei") ||
             has("pingfang") || has("sourcehan") || has("notosanscjk") || has("notoserifcjk")) return FontRole::CjkSC;
 
@@ -751,17 +811,22 @@ struct SystemFontManager {
         return FontRole::Sans;
     }
 
-    SysGlyphResult render_from_face(const SysFace& sf, uint32_t cp, bool vertical) const {
+    SysGlyphResult render_from_face(const SysFace& sf, uint32_t cp, bool vertical, bool synth_italic = false) const {
         SysGlyphResult res;
-        auto it = sf.unicode_to_gid.find(cp);
-        if (it == sf.unicode_to_gid.end()) return res;
-        uint16_t gid = it->second;
+        uint16_t gid = sf.lookup_gid(cp);
+        if (gid == 0) return res;
         if (vertical) {
+            sf.ensure_gsub_vert();
             if (auto vit = sf.vert_subst.find(gid); vit != sf.vert_subst.end()) gid = vit->second;
         }
         double s = 1000.0 / static_cast<double>(sf.upem);
+        Mat m = Mat::scale(s, s);
+        if (synth_italic) {
+            // Synthetic 12-degree oblique shear when system lacks an italic/oblique face
+            m = m.concat(Mat{1.0, 0.0, 0.21255656, 1.0, 0.0, 0.0});
+        }
         int budget = 8192;
-        if (sf.extract_glyph(gid, Mat::scale(s, s), res.path, 0, budget)) {
+        if (sf.extract_glyph(gid, m, res.path, 0, budget)) {
             res.advance_x = sf.get_advance_1000(gid);
             res.found = true;
         }
@@ -771,15 +836,19 @@ struct SystemFontManager {
     SysGlyphResult lookup(std::string_view base_font, uint32_t cp, bool vertical) {
         std::lock_guard<std::mutex> lk(mtx);
         FontRole role = classify_font_name(base_font);
+        bool want_italic = (role == FontRole::SansItalic || role == FontRole::SansBoldItalic ||
+                            role == FontRole::SerifItalic || role == FontRole::SerifBoldItalic ||
+                            role == FontRole::MonoItalic || role == FontRole::MonoBoldItalic);
         if (auto primary = get_role(role)) {
-            auto r = render_from_face(*primary, cp, vertical);
+            bool synth_it = (want_italic && !primary->is_italic);
+            auto r = render_from_face(*primary, cp, vertical, synth_it);
             if (r.found) return r;
             // Synthetic diacritic composition if primary lacks precomposed glyph
             uint32_t bcp = 0, acp = 0;
             bool below = false;
             if (decompose_diacritic(cp, bcp, acp, below)) {
-                auto rb = render_from_face(*primary, bcp, false);
-                auto ra = render_from_face(*primary, acp, false);
+                auto rb = render_from_face(*primary, bcp, false, synth_it);
+                auto ra = render_from_face(*primary, acp, false, synth_it);
                 if (rb.found && ra.found) {
                     Rect bbb = rb.path.bounds(Mat::identity());
                     Rect abb = ra.path.bounds(Mat::identity());
@@ -799,7 +868,7 @@ struct SystemFontManager {
         ensure_fallbacks();
         for (const auto& fb : fallback_list) {
             if (!fb) continue;
-            auto r = render_from_face(*fb, cp, vertical);
+            auto r = render_from_face(*fb, cp, vertical, want_italic && !fb->is_italic);
             if (r.found) return r;
         }
         return {};

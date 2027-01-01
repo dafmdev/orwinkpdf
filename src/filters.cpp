@@ -307,7 +307,53 @@ void InflateStream::init_fixed_tables() {
     dist_tab_.build(dl, 32);
 }
 
+void InflateStream::refill_upstream() noexcept {
+    if (!upstream_) return;
+    if (up_buf_.empty()) up_buf_.resize(65536);
+    size_t rem = (in_pos_ < in_len_) ? (in_len_ - in_pos_) : 0;
+    if (rem > 0 && in_data_ != nullptr) {
+        std::memmove(up_buf_.data(), in_data_ + in_pos_, rem);
+    }
+    size_t got = upstream_->read(up_buf_.data() + rem, up_buf_.size() - rem);
+    in_data_ = up_buf_.data();
+    in_pos_ = 0;
+    in_len_ = rem + got;
+}
+
+void InflateStream::reset(ByteSource* upstream) {
+    upstream_ = upstream;
+    if (up_buf_.empty()) up_buf_.resize(65536);
+    in_data_ = up_buf_.data();
+    in_pos_ = 0;
+    in_len_ = 0;
+    refill_upstream();
+    bitbuf_ = 0;
+    nbits_ = 0;
+    win_pos_ = 0;
+    bfinal_ = false;
+    done_ = false;
+    err_ = false;
+    stored_rem_ = 0;
+    match_len_ = 0;
+    match_dist_ = 0;
+
+    if (in_len_ - in_pos_ >= 2) {
+        uint8_t cmf = in_data_[in_pos_];
+        uint8_t flg = in_data_[in_pos_ + 1];
+        if ((cmf & 0x0F) == 8 && (cmf >> 4) <= 7 && (((static_cast<uint32_t>(cmf) << 8) | flg) % 31) == 0) {
+            in_pos_ += 2;
+            if (flg & 0x20) {
+                if (in_pos_ + 4 > in_len_) refill_upstream();
+                if (in_pos_ + 4 > in_len_) { err_ = true; state_ = State::Error; return; }
+                in_pos_ += 4;
+            }
+        }
+    }
+    state_ = State::BlockHeader;
+}
+
 void InflateStream::reset(std::span<const uint8_t> input) {
+    upstream_ = nullptr;
     in_data_ = input.data();
     in_len_ = input.size();
     in_pos_ = 0;
@@ -516,6 +562,7 @@ size_t InflateStream::read(uint8_t* dst, size_t want) {
                 stored_rem_--;
             }
             if (stored_rem_ > 0 && produced < want) {
+                if (upstream_ && in_pos_ >= in_len_) refill_upstream();
                 size_t avail = in_len_ - in_pos_;
                 size_t n = std::min({static_cast<size_t>(stored_rem_), want - produced, avail});
                 if (n == 0) {
@@ -981,6 +1028,364 @@ bool apply_predictor(std::span<const uint8_t> in, std::vector<uint8_t>& out,
     if (in.size() > max_out) return false;
     out.assign(in.begin(), in.end());
     return true;
+}
+
+// ============================================================
+// Composable Streaming ByteSource Implementations (64 KB/stage)
+// ============================================================
+
+namespace {
+
+class SpanSource final : public ByteSource {
+    std::span<const uint8_t> data_;
+    size_t pos_ = 0;
+public:
+    explicit SpanSource(std::span<const uint8_t> d) : data_(d) {}
+    size_t read(uint8_t* dst, size_t want) override {
+        size_t avail = data_.size() - pos_;
+        size_t n = std::min(want, avail);
+        if (n > 0) { std::memcpy(dst, data_.data() + pos_, n); pos_ += n; }
+        return n;
+    }
+};
+
+class AsciiHexSource final : public ByteSource {
+    std::unique_ptr<ByteSource> up_;
+    std::vector<uint8_t> buf_;
+    size_t pos_ = 0, len_ = 0;
+    int hi_ = -1;
+    bool done_ = false;
+public:
+    explicit AsciiHexSource(std::unique_ptr<ByteSource> up) : up_(std::move(up)), buf_(65536) {}
+    size_t read(uint8_t* dst, size_t want) override {
+        size_t out = 0;
+        while (out < want && !done_) {
+            if (pos_ >= len_) {
+                pos_ = 0; len_ = up_->read(buf_.data(), buf_.size());
+                if (len_ == 0) {
+                    if (hi_ >= 0) { dst[out++] = static_cast<uint8_t>(hi_ << 4); hi_ = -1; }
+                    done_ = true; break;
+                }
+            }
+            uint8_t c = buf_[pos_++];
+            if (c == '>') {
+                if (hi_ >= 0) { dst[out++] = static_cast<uint8_t>(hi_ << 4); hi_ = -1; }
+                done_ = true; break;
+            }
+            int v = hex_val(c);
+            if (v < 0) continue;
+            if (hi_ < 0) hi_ = v;
+            else { dst[out++] = static_cast<uint8_t>((hi_ << 4) | v); hi_ = -1; }
+        }
+        return out;
+    }
+};
+
+class Ascii85Source final : public ByteSource {
+    std::unique_ptr<ByteSource> up_;
+    std::vector<uint8_t> buf_;
+    size_t pos_ = 0, len_ = 0;
+    uint64_t tuple_ = 0;
+    int count_ = 0;
+    uint8_t pending_[4]{};
+    int pend_pos_ = 0, pend_len_ = 0;
+    bool done_ = false;
+    static constexpr uint64_t pow85[5] = {52200625ULL, 614125ULL, 7225ULL, 85ULL, 1ULL};
+public:
+    explicit Ascii85Source(std::unique_ptr<ByteSource> up) : up_(std::move(up)), buf_(65536) {}
+    size_t read(uint8_t* dst, size_t want) override {
+        size_t out = 0;
+        while (out < want) {
+            while (pend_pos_ < pend_len_ && out < want) dst[out++] = pending_[pend_pos_++];
+            if (out >= want || done_) break;
+            if (pos_ >= len_) {
+                pos_ = 0; len_ = up_->read(buf_.data(), buf_.size());
+                if (len_ == 0) {
+                    if (count_ > 1) {
+                        for (int k = count_; k < 5; ++k) tuple_ += 84ULL * pow85[k];
+                        if (tuple_ <= 0xFFFFFFFFULL) {
+                            pend_pos_ = 0; pend_len_ = count_ - 1;
+                            for (int k = 0; k < pend_len_; ++k) pending_[k] = static_cast<uint8_t>((tuple_ >> (24 - 8 * k)) & 0xFF);
+                        }
+                    }
+                    count_ = 0; done_ = true; continue;
+                }
+            }
+            uint8_t c = buf_[pos_++];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\0') continue;
+            if (c == '~') {
+                if (count_ > 1) {
+                    for (int k = count_; k < 5; ++k) tuple_ += 84ULL * pow85[k];
+                    if (tuple_ <= 0xFFFFFFFFULL) {
+                        pend_pos_ = 0; pend_len_ = count_ - 1;
+                        for (int k = 0; k < pend_len_; ++k) pending_[k] = static_cast<uint8_t>((tuple_ >> (24 - 8 * k)) & 0xFF);
+                    }
+                }
+                count_ = 0; done_ = true; continue;
+            }
+            if (c == 'z') {
+                if (count_ != 0) { done_ = true; break; }
+                pend_pos_ = 0; pend_len_ = 4;
+                pending_[0] = pending_[1] = pending_[2] = pending_[3] = 0;
+                continue;
+            }
+            if (c < '!' || c > 'u') continue;
+            tuple_ += static_cast<uint64_t>(c - '!') * pow85[count_++];
+            if (count_ == 5) {
+                if (tuple_ > 0xFFFFFFFFULL) { done_ = true; break; }
+                pend_pos_ = 0; pend_len_ = 4;
+                pending_[0] = static_cast<uint8_t>((tuple_ >> 24) & 0xFF);
+                pending_[1] = static_cast<uint8_t>((tuple_ >> 16) & 0xFF);
+                pending_[2] = static_cast<uint8_t>((tuple_ >> 8) & 0xFF);
+                pending_[3] = static_cast<uint8_t>(tuple_ & 0xFF);
+                tuple_ = 0; count_ = 0;
+            }
+        }
+        return out;
+    }
+};
+
+class RleSource final : public ByteSource {
+    std::unique_ptr<ByteSource> up_;
+    std::vector<uint8_t> buf_;
+    size_t pos_ = 0, len_ = 0;
+    size_t lit_rem_ = 0, rep_rem_ = 0;
+    uint8_t rep_byte_ = 0;
+    bool done_ = false;
+    bool next_byte(uint8_t& b) {
+        if (pos_ >= len_) {
+            pos_ = 0; len_ = up_->read(buf_.data(), buf_.size());
+            if (len_ == 0) return false;
+        }
+        b = buf_[pos_++];
+        return true;
+    }
+public:
+    explicit RleSource(std::unique_ptr<ByteSource> up) : up_(std::move(up)), buf_(65536) {}
+    size_t read(uint8_t* dst, size_t want) override {
+        size_t out = 0;
+        while (out < want && !done_) {
+            if (rep_rem_ > 0) {
+                size_t n = std::min(want - out, rep_rem_);
+                std::memset(dst + out, rep_byte_, n);
+                out += n; rep_rem_ -= n;
+                continue;
+            }
+            if (lit_rem_ > 0) {
+                if (pos_ >= len_) {
+                    pos_ = 0; len_ = up_->read(buf_.data(), buf_.size());
+                    if (len_ == 0) { done_ = true; break; }
+                }
+                size_t n = std::min({want - out, lit_rem_, len_ - pos_});
+                std::memcpy(dst + out, buf_.data() + pos_, n);
+                out += n; pos_ += n; lit_rem_ -= n;
+                continue;
+            }
+            uint8_t hdr = 0;
+            if (!next_byte(hdr) || hdr == 128) { done_ = true; break; }
+            if (hdr < 128) {
+                lit_rem_ = static_cast<size_t>(hdr) + 1;
+            } else {
+                if (!next_byte(rep_byte_)) { done_ = true; break; }
+                rep_rem_ = static_cast<size_t>(257 - hdr);
+            }
+        }
+        return out;
+    }
+};
+
+class FlateSource final : public ByteSource {
+    std::unique_ptr<ByteSource> up_;
+    InflateStream inf_;
+public:
+    explicit FlateSource(std::unique_ptr<ByteSource> up) : up_(std::move(up)) {
+        inf_.reset(up_.get());
+    }
+    size_t read(uint8_t* dst, size_t want) override {
+        if (inf_.eof() || inf_.error()) return 0;
+        return inf_.read(dst, want);
+    }
+};
+
+class LzwSource final : public ByteSource {
+    static constexpr int CLEAR_CODE = 256;
+    static constexpr int EOD_CODE = 257;
+    static constexpr int MAX_DICT = 4096;
+    std::unique_ptr<ByteSource> up_;
+    std::vector<uint8_t> buf_;
+    size_t pos_ = 0, len_ = 0;
+    uint64_t bitbuf_ = 0;
+    int nbits_ = 0;
+    uint16_t prefix_[MAX_DICT]{};
+    uint8_t suffix_[MAX_DICT]{};
+    uint8_t stack_[MAX_DICT]{};
+    int sp_ = 0;
+    int next_code_ = 258;
+    int code_bits_ = 9;
+    int prev_code_ = -1;
+    uint8_t first_char_ = 0;
+    int early_ = 1;
+    bool done_ = false;
+    int read_code(int bits) {
+        while (nbits_ < bits) {
+            if (pos_ >= len_) {
+                pos_ = 0; len_ = up_->read(buf_.data(), buf_.size());
+                if (len_ == 0) return -1;
+            }
+            bitbuf_ = (bitbuf_ << 8) | buf_[pos_++];
+            nbits_ += 8;
+        }
+        nbits_ -= bits;
+        return static_cast<int>((bitbuf_ >> nbits_) & ((1u << bits) - 1u));
+    }
+public:
+    LzwSource(std::unique_ptr<ByteSource> up, const LzwParams& p)
+        : up_(std::move(up)), buf_(65536), early_(p.early_change ? 1 : 0) {}
+    size_t read(uint8_t* dst, size_t want) override {
+        size_t out = 0;
+        while (out < want) {
+            while (sp_ > 0 && out < want) dst[out++] = stack_[--sp_];
+            if (out >= want || done_) break;
+            int code = read_code(code_bits_);
+            if (code < 0 || code == EOD_CODE) { done_ = true; break; }
+            if (code == CLEAR_CODE) {
+                next_code_ = 258; code_bits_ = 9; prev_code_ = -1;
+                continue;
+            }
+            int cur = code;
+            if (cur >= next_code_) {
+                if (cur > next_code_ || prev_code_ < 0) { done_ = true; break; }
+                stack_[sp_++] = first_char_;
+                cur = prev_code_;
+            }
+            while (cur >= 256) {
+                if (sp_ >= MAX_DICT) { done_ = true; break; }
+                stack_[sp_++] = suffix_[cur];
+                cur = prefix_[cur];
+            }
+            if (done_) break;
+            first_char_ = static_cast<uint8_t>(cur);
+            stack_[sp_++] = first_char_;
+            if (prev_code_ >= 0 && next_code_ < MAX_DICT) {
+                prefix_[next_code_] = static_cast<uint16_t>(prev_code_);
+                suffix_[next_code_] = first_char_;
+                ++next_code_;
+                if (next_code_ == (1 << code_bits_) - early_ && code_bits_ < 12) ++code_bits_;
+            }
+            prev_code_ = code;
+        }
+        return out;
+    }
+};
+
+class PredictorSource final : public ByteSource {
+    std::unique_ptr<ByteSource> up_;
+    PredictorParams p_;
+    size_t row_bytes_ = 0;
+    int bpp_ = 1;
+    bool is_png_ = false;
+    std::vector<uint8_t> prev_row_;
+    std::vector<uint8_t> cur_row_;
+    std::vector<uint8_t> raw_row_;
+    size_t out_pos_ = 0, out_len_ = 0;
+    bool done_ = false;
+    size_t read_exact(uint8_t* dst, size_t n) {
+        size_t got = 0;
+        while (got < n) {
+            size_t r = up_->read(dst + got, n - got);
+            if (r == 0) break;
+            got += r;
+        }
+        return got;
+    }
+public:
+    PredictorSource(std::unique_ptr<ByteSource> up, const PredictorParams& p) : up_(std::move(up)), p_(p) {
+        int colors = std::clamp(p.colors, 1, 64);
+        int bpc = (p.bits_per_component == 1 || p.bits_per_component == 2 ||
+                   p.bits_per_component == 4 || p.bits_per_component == 8 ||
+                   p.bits_per_component == 16) ? p.bits_per_component : 8;
+        int cols = std::clamp(p.columns, 1, 64'000'000);
+        uint64_t row_bits = static_cast<uint64_t>(cols) * static_cast<uint64_t>(colors) * static_cast<uint64_t>(bpc);
+        uint64_t rb64 = (row_bits + 7ULL) / 8ULL;
+        if (rb64 == 0 || rb64 > 64ULL * 1024 * 1024) {
+            row_bytes_ = 0;
+            done_ = true;
+            return;
+        }
+        row_bytes_ = static_cast<size_t>(rb64);
+        bpp_ = std::max(1, (colors * bpc + 7) / 8);
+        is_png_ = (p.predictor >= 10 && p.predictor <= 15);
+        prev_row_.assign(row_bytes_, 0);
+        cur_row_.resize(row_bytes_);
+        raw_row_.resize(row_bytes_ + (is_png_ ? 1 : 0));
+    }
+    size_t read(uint8_t* dst, size_t want) override {
+        if (p_.predictor <= 1 || row_bytes_ == 0) return up_->read(dst, want);
+        size_t out = 0;
+        while (out < want) {
+            if (out_pos_ < out_len_) {
+                size_t n = std::min(want - out, out_len_ - out_pos_);
+                std::memcpy(dst + out, cur_row_.data() + out_pos_, n);
+                out += n; out_pos_ += n;
+                continue;
+            }
+            if (done_) break;
+            if (is_png_) {
+                size_t got = read_exact(raw_row_.data(), row_bytes_ + 1);
+                if (got <= 1) { done_ = true; break; }
+                size_t part = got - 1;
+                std::memcpy(cur_row_.data(), raw_row_.data() + 1, part);
+                unfilter_png_row(raw_row_[0], cur_row_.data(), prev_row_.data(), part, bpp_);
+                if (part == row_bytes_) std::memcpy(prev_row_.data(), cur_row_.data(), row_bytes_);
+                out_pos_ = 0; out_len_ = part;
+            } else if (p_.predictor == 2) {
+                size_t got = read_exact(cur_row_.data(), row_bytes_);
+                if (got == 0) { done_ = true; break; }
+                int colors = std::max(1, p_.colors);
+                if (p_.bits_per_component == 8) {
+                    for (size_t i = static_cast<size_t>(colors); i < got; ++i)
+                        cur_row_[i] = static_cast<uint8_t>(cur_row_[i] + cur_row_[i - colors]);
+                } else if (p_.bits_per_component == 16) {
+                    size_t samples = got / 2;
+                    for (size_t s = static_cast<size_t>(colors); s < samples; ++s) {
+                        uint16_t prev = static_cast<uint16_t>((cur_row_[(s - colors) * 2] << 8) | cur_row_[(s - colors) * 2 + 1]);
+                        uint16_t cur = static_cast<uint16_t>((cur_row_[s * 2] << 8) | cur_row_[s * 2 + 1]);
+                        uint16_t sum = static_cast<uint16_t>(prev + cur);
+                        cur_row_[s * 2] = static_cast<uint8_t>(sum >> 8);
+                        cur_row_[s * 2 + 1] = static_cast<uint8_t>(sum & 0xFF);
+                    }
+                }
+                out_pos_ = 0; out_len_ = got;
+            } else {
+                done_ = true; break;
+            }
+        }
+        return out;
+    }
+};
+
+} // namespace
+
+std::unique_ptr<ByteSource> make_span_source(std::span<const uint8_t> data) {
+    return std::make_unique<SpanSource>(data);
+}
+std::unique_ptr<ByteSource> make_ascii_hex_source(std::unique_ptr<ByteSource> up) {
+    return std::make_unique<AsciiHexSource>(std::move(up));
+}
+std::unique_ptr<ByteSource> make_ascii85_source(std::unique_ptr<ByteSource> up) {
+    return std::make_unique<Ascii85Source>(std::move(up));
+}
+std::unique_ptr<ByteSource> make_rle_source(std::unique_ptr<ByteSource> up) {
+    return std::make_unique<RleSource>(std::move(up));
+}
+std::unique_ptr<ByteSource> make_flate_source(std::unique_ptr<ByteSource> up) {
+    return std::make_unique<FlateSource>(std::move(up));
+}
+std::unique_ptr<ByteSource> make_lzw_source(std::unique_ptr<ByteSource> up, const LzwParams& p) {
+    return std::make_unique<LzwSource>(std::move(up), p);
+}
+std::unique_ptr<ByteSource> make_predictor_source(std::unique_ptr<ByteSource> up, const PredictorParams& p) {
+    return std::make_unique<PredictorSource>(std::move(up), p);
 }
 
 } // namespace orwink::filters

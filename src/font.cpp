@@ -203,7 +203,7 @@ bool parse_truetype_tables(Font& f) {
             } else if (fmt == 4 && srem >= 14) {
                 uint16_t seg_x2 = u16be(sub + 6);
                 int segs = seg_x2 / 2;
-                if (static_cast<size_t>(16 + segs * 8) <= srem) {
+                if ((seg_x2 & 1) == 0 && static_cast<size_t>(16) + static_cast<size_t>(seg_x2) * 4 <= srem) {
                     const uint8_t* end_c = sub + 14;
                     const uint8_t* start_c = end_c + seg_x2 + 2;
                     const uint8_t* id_delta = start_c + seg_x2;
@@ -596,14 +596,16 @@ bool parse_cff_font(Font& f) {
         return true;
     };
 
-    size_t cs_off = 0, charset_off = 0, priv_sz = 0, priv_off = 0, fdarr_off = 0, fdsel_off = 0;
+    size_t cs_off = 0, charset_off = 0, enc_off = 0, priv_sz = 0, priv_off = 0, fdarr_off = 0, fdsel_off = 0;
     bool has_top_matrix = false;
+    bool has_enc_op = false;
     for (const auto& e : top_dict) {
         if (e.op == 0x0C1E) f.cff.is_cid = true; // ROS
         else if (e.op == 0x0C07 && e.vals.size() >= 6) {
             f.cff.font_matrix = {e.vals[0], e.vals[1], e.vals[2], e.vals[3], e.vals[4], e.vals[5]};
             has_top_matrix = true;
         } else if (e.op == 15 && !e.vals.empty()) { (void)dict_size(e.vals[0], charset_off); }
+        else if (e.op == 16 && !e.vals.empty()) { has_enc_op = true; (void)dict_size(e.vals[0], enc_off); }
         else if (e.op == 17 && !e.vals.empty()) { (void)dict_size(e.vals[0], cs_off); }
         else if (e.op == 18 && e.vals.size() >= 2) {
             if (!dict_size(e.vals[0], priv_sz) || !dict_size(e.vals[1], priv_off)) {
@@ -692,14 +694,21 @@ bool parse_cff_font(Font& f) {
         }
     }
 
-    // Parse charset (maps GID -> SID or CID)
+    // Parse charset (maps GID -> SID or CID) and retain gid -> name for CFF built-in Encoding!
+    std::vector<std::string> gid_to_name(nglyphs);
+    if (nglyphs > 0) gid_to_name[0] = ".notdef";
     if (charset_off >= 3 && charset_off < sz) {
         uint8_t fmt = d[charset_off];
         size_t p = charset_off + 1;
         size_t gid = 1;
         auto reg = [&](uint16_t sid) {
-            if (f.cff.is_cid) f.cff.cid_to_gid[sid] = static_cast<uint16_t>(gid);
-            else f.cff.name_to_gid[get_sid(sid)] = static_cast<uint16_t>(gid);
+            if (f.cff.is_cid) {
+                f.cff.cid_to_gid[sid] = static_cast<uint16_t>(gid);
+            } else {
+                std::string nm = get_sid(sid);
+                f.cff.name_to_gid[nm] = static_cast<uint16_t>(gid);
+                if (gid < nglyphs) gid_to_name[gid] = nm;
+            }
             ++gid;
         };
         if (fmt == 0) {
@@ -716,7 +725,56 @@ bool parse_cff_font(Font& f) {
             }
         }
     } else if (charset_off == 0) {
-        for (size_t g = 1; g < nglyphs && g < 229; ++g) f.cff.name_to_gid[get_sid(static_cast<uint16_t>(g))] = static_cast<uint16_t>(g);
+        for (size_t g = 1; g < nglyphs && g < 229; ++g) {
+            std::string nm = get_sid(static_cast<uint16_t>(g));
+            f.cff.name_to_gid[nm] = static_cast<uint16_t>(g);
+            gid_to_name[g] = nm;
+        }
+    }
+
+    // Parse CFF Top DICT op 16 built-in Encoding (CFF Spec §12: 0=Standard, 1=Expert, >=2=Format 0/1 + Supplement)
+    if (!f.cff.is_cid) {
+        if (!has_enc_op || enc_off == 0) {
+            init_standard_encoding(f.cff.encoding);
+            f.cff.has_builtin_encoding = true;
+        } else if (enc_off >= 2 && enc_off < sz) {
+            uint8_t fmt = d[enc_off];
+            uint8_t base_fmt = fmt & 0x7Fu;
+            size_t p = enc_off + 1;
+            if (base_fmt == 0 && p < sz) {
+                uint8_t ncodes = d[p++];
+                for (uint8_t i = 0; i < ncodes && p < sz; ++i) {
+                    uint8_t code = d[p++];
+                    size_t gid = static_cast<size_t>(i) + 1;
+                    if (gid < nglyphs && !gid_to_name[gid].empty()) {
+                        f.cff.encoding[code] = gid_to_name[gid];
+                    }
+                }
+                f.cff.has_builtin_encoding = true;
+            } else if (base_fmt == 1 && p < sz) {
+                uint8_t nranges = d[p++];
+                size_t gid = 1;
+                for (uint8_t r = 0; r < nranges && p + 2 <= sz; ++r) {
+                    uint8_t first = d[p++];
+                    uint8_t nleft = d[p++];
+                    for (int k = 0; k <= nleft && gid < nglyphs; ++k, ++gid) {
+                        int code = static_cast<int>(first) + k;
+                        if (code < 256 && !gid_to_name[gid].empty()) {
+                            f.cff.encoding[code] = gid_to_name[gid];
+                        }
+                    }
+                }
+                f.cff.has_builtin_encoding = true;
+            }
+            if ((fmt & 0x80u) && p < sz) {
+                uint8_t nsups = d[p++];
+                for (uint8_t s = 0; s < nsups && p + 3 <= sz; ++s) {
+                    uint8_t code = d[p++];
+                    uint16_t sid = u16be(d + p); p += 2;
+                    f.cff.encoding[code] = get_sid(sid);
+                }
+            }
+        }
     }
 
     f.cff.parsed = true;
@@ -740,6 +798,8 @@ void exec_type2_cs(const Font& f, uint16_t gid, raster::Path& out, int seac_dept
 
     double st[64];
     int sp = 0;
+    double transient[32]{};
+    uint32_t rng_state = 0x12345678u;
     double cx = 0.0, cy = 0.0;
     bool open = false;
     bool has_width = false;
@@ -920,7 +980,67 @@ void exec_type2_cs(const Font& f, uint16_t gid, raster::Path& out, int seac_dept
                 return;
             } else if (b == 12 && i < len) {
                 uint8_t op2 = p[i++];
-                if (op2 == 35 && sp >= 13) { // flex
+                if (op2 == 3 && sp >= 2) { // and
+                    double b_ = st[--sp], a_ = st[--sp];
+                    st[sp++] = (a_ != 0.0 && b_ != 0.0) ? 1.0 : 0.0;
+                } else if (op2 == 4 && sp >= 2) { // or
+                    double b_ = st[--sp], a_ = st[--sp];
+                    st[sp++] = (a_ != 0.0 || b_ != 0.0) ? 1.0 : 0.0;
+                } else if (op2 == 5 && sp >= 1) { // not
+                    st[sp - 1] = (st[sp - 1] == 0.0) ? 1.0 : 0.0;
+                } else if (op2 == 9 && sp >= 1) { // abs
+                    st[sp - 1] = std::abs(st[sp - 1]);
+                } else if (op2 == 10 && sp >= 2) { // add
+                    double b_ = st[--sp]; st[sp - 1] += b_;
+                } else if (op2 == 11 && sp >= 2) { // sub
+                    double b_ = st[--sp]; st[sp - 1] -= b_;
+                } else if (op2 == 12 && sp >= 2) { // div
+                    double b_ = st[--sp]; st[sp - 1] = (b_ != 0.0) ? (st[sp - 1] / b_) : 0.0;
+                } else if (op2 == 14 && sp >= 1) { // neg
+                    st[sp - 1] = -st[sp - 1];
+                } else if (op2 == 15 && sp >= 2) { // eq
+                    double b_ = st[--sp], a_ = st[--sp];
+                    st[sp++] = (a_ == b_) ? 1.0 : 0.0;
+                } else if (op2 == 18 && sp >= 1) { // drop
+                    --sp;
+                } else if (op2 == 20 && sp >= 2) { // put
+                    int idx = static_cast<int>(st[--sp]);
+                    double val = st[--sp];
+                    if (idx >= 0 && idx < 32) transient[idx] = val;
+                } else if (op2 == 21 && sp >= 1) { // get
+                    int idx = static_cast<int>(st[--sp]);
+                    st[sp++] = (idx >= 0 && idx < 32) ? transient[idx] : 0.0;
+                } else if (op2 == 22 && sp >= 4) { // ifelse: s1 s2 v1 v2 -> (v1 <= v2 ? s1 : s2)
+                    double v2 = st[--sp], v1 = st[--sp], s2 = st[--sp], s1 = st[--sp];
+                    st[sp++] = (v1 <= v2) ? s1 : s2;
+                } else if (op2 == 23) { // random (0, 1]
+                    rng_state = rng_state * 1664525u + 1013904223u;
+                    if (sp < 64) st[sp++] = static_cast<double>((rng_state >> 8) + 1u) / 16777216.0;
+                } else if (op2 == 24 && sp >= 2) { // mul
+                    double b_ = st[--sp]; st[sp - 1] *= b_;
+                } else if (op2 == 26 && sp >= 1) { // sqrt
+                    st[sp - 1] = (st[sp - 1] > 0.0) ? std::sqrt(st[sp - 1]) : 0.0;
+                } else if (op2 == 27 && sp >= 1 && sp < 64) { // dup
+                    st[sp] = st[sp - 1]; ++sp;
+                } else if (op2 == 28 && sp >= 2) { // exch
+                    std::swap(st[sp - 1], st[sp - 2]);
+                } else if (op2 == 29 && sp >= 1) { // index
+                    int idx = static_cast<int>(st[--sp]);
+                    if (idx < 0) idx = 0;
+                    if (sp > 0) {
+                        int pick = sp - 1 - idx;
+                        if (pick < 0) pick = 0;
+                        st[sp++] = st[pick];
+                    }
+                } else if (op2 == 30 && sp >= 2) { // roll
+                    int j = static_cast<int>(st[--sp]);
+                    int n = static_cast<int>(st[--sp]);
+                    if (n > 1 && n <= sp) {
+                        j %= n;
+                        if (j < 0) j += n;
+                        if (j > 0) std::rotate(st + (sp - n), st + (sp - j), st + sp);
+                    }
+                } else if (op2 == 35 && sp >= 13) { // flex
                     curve(st[0], st[1], st[2], st[3], st[4], st[5]);
                     curve(st[6], st[7], st[8], st[9], st[10], st[11]);
                     sp = 0;
@@ -1102,11 +1222,22 @@ void exec_type1_cs(const Font& f, const std::string& gname, raster::Path& out, i
 
     double st[64];
     int sp = 0;
+    double ps_st[64];
+    int ps_sp = 0;
+    bool in_flex = false;
+    Vec2 flex_pts[16]{};
+    int flex_n = 0;
     double cx = 0.0, cy = 0.0;
+    double sbx = 0.0;
     bool open = false;
     int op_budget = 25000; // Strictly defeats type1_subrs 10^9 call bomb!
 
     auto move = [&](double dx, double dy) {
+        if (in_flex) {
+            cx += dx; cy += dy;
+            if (flex_n < 16) flex_pts[flex_n++] = {cx, cy};
+            return;
+        }
         if (open) out.close();
         cx += dx; cy += dy;
         Vec2 p = xm.apply(cx, cy);
@@ -1144,7 +1275,7 @@ void exec_type1_cs(const Font& f, const std::string& gname, raster::Path& out, i
                 }
                 if (sp < 64) st[sp++] = v;
             } else if (b == 13) { // hsbw
-                if (sp >= 2) { cx = st[0]; cy = 0.0; }
+                if (sp >= 2) { sbx = st[0]; cx = st[0]; cy = 0.0; }
                 sp = 0;
             } else if (b == 4) { if (sp >= 1) move(0.0, st[0]); sp = 0; }
             else if (b == 22) { if (sp >= 1) move(st[0], 0.0); sp = 0; }
@@ -1163,10 +1294,10 @@ void exec_type1_cs(const Font& f, const std::string& gname, raster::Path& out, i
             else if (b == 14) { if (open) out.close(); return; }
             else if (b == 12 && i < len) {
                 uint8_t op2 = p[i++];
-                if (op2 == 6 && sp >= 5 && depth == 0 && seac_depth == 0) { // seac: asb adx ady bchar achar
-                    double asb = st[0], adx = st[1], ady = st[2];
-                    uint8_t bcode = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(st[3]), 0, 255));
-                    uint8_t acode = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(st[4]), 0, 255));
+                if (op2 == 6 && sp >= 5 && seac_depth == 0) { // seac (allowed inside subrs too!): asb adx ady bchar achar
+                    double asb = st[sp - 5], adx = st[sp - 4], ady = st[sp - 3];
+                    uint8_t bcode = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(st[sp - 2]), 0, 255));
+                    uint8_t acode = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(st[sp - 1]), 0, 255));
                     std::string bname(standard_encoding_name(bcode));
                     std::string aname(standard_encoding_name(acode));
                     if (!bname.empty() && bname != gname && f.t1.charstrings.contains(bname)) {
@@ -1175,23 +1306,54 @@ void exec_type1_cs(const Font& f, const std::string& gname, raster::Path& out, i
                     if (!aname.empty() && aname != gname && f.t1.charstrings.contains(aname)) {
                         raster::Path acc;
                         exec_type1_cs(f, aname, acc, seac_depth + 1);
-                        Vec2 sh = xm.apply_vec(adx - asb, ady);
+                        Vec2 sh = xm.apply_vec(adx + sbx - asb, ady);
                         out.append(acc, Mat::translate(sh.x, sh.y));
                     }
                     return;
-                } else if (op2 == 7 && sp >= 4) { cx = st[0]; cy = st[1]; sp = 0; } // sbw
+                } else if (op2 == 7 && sp >= 4) { sbx = st[0]; cx = st[0]; cy = st[1]; sp = 0; } // sbw
                 else if (op2 == 12 && sp >= 2) { // div
                     double b_ = st[--sp], a_ = st[--sp];
                     st[sp++] = (b_ != 0.0) ? (a_ / b_) : 0.0;
-                } else if (op2 == 16 && sp >= 2) { // callothersubr
-                    double dn = st[sp - 2];
-                    if (!std::isfinite(dn) || dn < 0.0 || dn > static_cast<double>(sp - 2)) {
-                        sp = 0;
-                    } else {
-                        int n = static_cast<int>(dn);
-                        sp = std::max(0, sp - 2 - n);
+                } else if (op2 == 16 && sp >= 2) { // callothersubr: arg1..argN N othersubr#
+                    int osn = static_cast<int>(st[--sp]);
+                    double dn = st[--sp];
+                    int n = (std::isfinite(dn) && dn >= 0.0 && dn <= static_cast<double>(sp)) ? static_cast<int>(dn) : 0;
+                    double args[32]{};
+                    int take = std::min(n, 32);
+                    for (int k = 0; k < n && sp > 0; ++k) {
+                        double v = st[--sp];
+                        if (k < take) args[k] = v;
                     }
-                } else if (op2 == 17) { // pop (ignore)
+                    if (osn == 1) {
+                        in_flex = true;
+                        flex_n = 0;
+                    } else if (osn == 2) {
+                        // Flex point marker
+                    } else if (osn == 0) {
+                        in_flex = false;
+                        if (flex_n >= 7) {
+                            Vec2 p1 = xm.apply(flex_pts[1].x, flex_pts[1].y);
+                            Vec2 p2 = xm.apply(flex_pts[2].x, flex_pts[2].y);
+                            Vec2 p3 = xm.apply(flex_pts[3].x, flex_pts[3].y);
+                            Vec2 p4 = xm.apply(flex_pts[4].x, flex_pts[4].y);
+                            Vec2 p5 = xm.apply(flex_pts[5].x, flex_pts[5].y);
+                            Vec2 p6 = xm.apply(flex_pts[6].x, flex_pts[6].y);
+                            out.cubic_to(p1.x, p1.y, p2.x, p2.y, p3.x, p3.y);
+                            out.cubic_to(p4.x, p4.y, p5.x, p5.y, p6.x, p6.y);
+                            cx = flex_pts[6].x;
+                            cy = flex_pts[6].y;
+                        }
+                        if (take >= 2) {
+                            if (ps_sp < 64) ps_st[ps_sp++] = args[0];
+                            if (ps_sp < 64) ps_st[ps_sp++] = args[1];
+                        }
+                    } else if (osn == 3) {
+                        if (take >= 1 && ps_sp < 64) ps_st[ps_sp++] = args[0];
+                    } else {
+                        for (int k = 0; k < take && ps_sp < 64; ++k) ps_st[ps_sp++] = args[k];
+                    }
+                } else if (op2 == 17) { // pop
+                    if (ps_sp > 0 && sp < 64) st[sp++] = ps_st[--ps_sp];
                 } else if (op2 == 33 && sp >= 2) { cx = st[0]; cy = st[1]; sp = 0; } // setcurrentpoint
                 else sp = 0;
             } else {
@@ -1204,7 +1366,136 @@ void exec_type1_cs(const Font& f, const std::string& gname, raster::Path& out, i
     if (open) out.close();
 }
 
-// Parse CMap / ToUnicode stream (bounded against tounicode_rango 4.3B code bombs!)
+// Parse full ISO 32000-1 §9.7.6 CMap stream into interval-native CMapTable (with codespace, notdef, usecmap!)
+std::shared_ptr<CMapTable> parse_cmap_table(pdf::Document& doc, const pdf::PdfObj& cmap_stream_obj, int depth = 0) {
+    if (depth > 8 || !cmap_stream_obj.is_stream()) return nullptr;
+    auto dec = doc.decode_stream(*cmap_stream_obj.stream, false, 16ULL * 1024 * 1024);
+    if (!dec.ok) return nullptr;
+
+    auto tbl = std::make_shared<CMapTable>();
+
+    if (const pdf::PdfObj* wm = cmap_stream_obj.dict_get("WMode")) {
+        if (doc.resolve(*wm).as_int(0) == 1) tbl->vertical = true;
+    }
+    if (const pdf::PdfObj* uc = cmap_stream_obj.dict_get("UseCMap")) {
+        pdf::PdfObj ruc = doc.resolve(*uc);
+        if (ruc.is_name()) {
+            tbl->parent = get_predefined_cmap(ruc.sval);
+        } else if (ruc.is_stream()) {
+            tbl->parent = parse_cmap_table(doc, ruc, depth + 1);
+        }
+    }
+
+    auto hex_to_u32 = [](const std::string& s) -> uint32_t {
+        uint32_t v = 0;
+        for (unsigned char c : s) v = (v << 8) | c;
+        return v;
+    };
+
+    pdf::Parser p(dec.data.data(), dec.data.size(), 0);
+    std::string last_name;
+    constexpr size_t MAX_RANGES = 262144;
+
+    while (!p.eof()) {
+        p.skip_ws();
+        if (p.eof()) break;
+        if (p.peek() == '/') {
+            pdf::PdfObj nm;
+            if (p.parse_obj(nm) && nm.is_name()) {
+                last_name = nm.sval;
+                if (last_name == "WMode") {
+                    pdf::PdfObj wv;
+                    if (p.parse_obj(wv) && wv.is_int() && wv.ival == 1) tbl->vertical = true;
+                }
+            }
+            continue;
+        }
+        std::string tok = p.parse_token();
+        if (tok.empty()) {
+            pdf::PdfObj dummy;
+            if (!p.parse_obj(dummy)) break;
+            continue;
+        }
+        if (tok == "usecmap" && !last_name.empty()) {
+            if (!tbl->parent) tbl->parent = get_predefined_cmap(last_name);
+        } else if (tok == "begincodespacerange") {
+            while (!p.eof()) {
+                p.skip_ws();
+                if (p.peek() == 'e') { p.parse_token(); break; }
+                pdf::PdfObj lo, hi;
+                if (!p.parse_obj(lo) || !p.parse_obj(hi)) break;
+                if (lo.is_string() && hi.is_string() && !lo.sval.empty() && lo.sval.size() <= 4 && lo.sval.size() == hi.sval.size()) {
+                    CodespaceRange r;
+                    r.len = static_cast<uint8_t>(lo.sval.size());
+                    for (uint8_t k = 0; k < r.len; ++k) {
+                        r.lo[k] = static_cast<uint8_t>(lo.sval[k]);
+                        r.hi[k] = static_cast<uint8_t>(hi.sval[k]);
+                    }
+                    if (tbl->codespaces.size() < 4096) tbl->codespaces.push_back(r);
+                }
+            }
+        } else if (tok == "begincidchar") {
+            while (!p.eof() && tbl->cid_ranges.size() < MAX_RANGES) {
+                p.skip_ws();
+                if (p.peek() == 'e') { p.parse_token(); break; }
+                pdf::PdfObj src, val;
+                if (!p.parse_obj(src) || !p.parse_obj(val)) break;
+                if (src.is_string() && !src.sval.empty() && src.sval.size() <= 4) {
+                    uint32_t sc = hex_to_u32(src.sval);
+                    uint32_t cid = static_cast<uint32_t>(val.as_int(0));
+                    tbl->cid_ranges.push_back({static_cast<uint8_t>(src.sval.size()), sc, sc, cid});
+                }
+            }
+        } else if (tok == "begincidrange") {
+            while (!p.eof() && tbl->cid_ranges.size() < MAX_RANGES) {
+                p.skip_ws();
+                if (p.peek() == 'e') { p.parse_token(); break; }
+                pdf::PdfObj lo, hi, val;
+                if (!p.parse_obj(lo) || !p.parse_obj(hi) || !p.parse_obj(val)) break;
+                if (lo.is_string() && hi.is_string() && !lo.sval.empty() && lo.sval.size() <= 4 && lo.sval.size() == hi.sval.size()) {
+                    uint32_t c0 = hex_to_u32(lo.sval);
+                    uint32_t c1 = hex_to_u32(hi.sval);
+                    if (c1 >= c0) {
+                        uint32_t cid0 = static_cast<uint32_t>(val.as_int(0));
+                        tbl->cid_ranges.push_back({static_cast<uint8_t>(lo.sval.size()), c0, c1, cid0});
+                    }
+                }
+            }
+        } else if (tok == "beginnotdefchar") {
+            while (!p.eof() && tbl->notdef_ranges.size() < MAX_RANGES) {
+                p.skip_ws();
+                if (p.peek() == 'e') { p.parse_token(); break; }
+                pdf::PdfObj src, val;
+                if (!p.parse_obj(src) || !p.parse_obj(val)) break;
+                if (src.is_string() && !src.sval.empty() && src.sval.size() <= 4) {
+                    uint32_t sc = hex_to_u32(src.sval);
+                    uint32_t cid = static_cast<uint32_t>(val.as_int(0));
+                    tbl->notdef_ranges.push_back({static_cast<uint8_t>(src.sval.size()), sc, sc, cid});
+                }
+            }
+        } else if (tok == "beginnotdefrange") {
+            while (!p.eof() && tbl->notdef_ranges.size() < MAX_RANGES) {
+                p.skip_ws();
+                if (p.peek() == 'e') { p.parse_token(); break; }
+                pdf::PdfObj lo, hi, val;
+                if (!p.parse_obj(lo) || !p.parse_obj(hi) || !p.parse_obj(val)) break;
+                if (lo.is_string() && hi.is_string() && !lo.sval.empty() && lo.sval.size() <= 4 && lo.sval.size() == hi.sval.size()) {
+                    uint32_t c0 = hex_to_u32(lo.sval);
+                    uint32_t c1 = hex_to_u32(hi.sval);
+                    if (c1 >= c0) {
+                        uint32_t cid = static_cast<uint32_t>(val.as_int(0));
+                        tbl->notdef_ranges.push_back({static_cast<uint8_t>(lo.sval.size()), c0, c1, cid});
+                    }
+                }
+            }
+        }
+    }
+    if (!tbl->vertical && tbl->parent && tbl->parent->vertical) tbl->vertical = true;
+    tbl->finalize();
+    return tbl;
+}
+
+// Parse ToUnicode CMap stream (bounded against tounicode_rango 4.3B code bombs!)
 void parse_cmap_stream(std::span<const uint8_t> data,
                        std::unordered_map<uint32_t, uint32_t>& dst,
                        bool& two_byte) {
@@ -1420,6 +1711,17 @@ GlyphOutline builtin_glyph_for_unicode(uint32_t cp, bool monospace, bool bold) {
 
 std::vector<Font::DecodedChar> Font::decode_string(std::string_view s) const {
     std::vector<DecodedChar> out;
+    if (kind == Kind::Type0 && cmap) {
+        const uint8_t* d = reinterpret_cast<const uint8_t*>(s.data());
+        size_t pos = 0;
+        while (pos < s.size()) {
+            uint32_t code = 0, cid = 0;
+            uint8_t blen = 1;
+            if (!cmap->next_code(d, s.size(), pos, code, cid, blen)) break;
+            out.push_back({code, cid, blen});
+        }
+        return out;
+    }
     if (kind == Kind::Type0 && utf16_cmap) {
         for (size_t i = 0; i + 1 < s.size(); i += 2) {
             uint32_t u1 = (static_cast<uint32_t>(static_cast<uint8_t>(s[i])) << 8) |
@@ -1496,6 +1798,50 @@ GlyphOutline Font::get_glyph(uint32_t code, uint32_t cid) const {
     std::string gname = (code < 256) ? code_to_name[code] : std::string();
     if (gname.empty() && t1.parsed && code < 256) gname = t1.encoding[code];
 
+    // 0. Tricky CJK stroke-assembled TrueType fonts (MingLiU/DFKai-SB/PMingLiU/BiauKai):
+    // Without TrueType bytecode hinting, raw glyf outlines have un-assembled overlapping strokes.
+    // When we know the Unicode codepoint and an OS CJK font provides it, prefer the clean system glyph.
+    if (!tt_data.empty() && tt_glyf_len > 0 && !base_font.empty()) {
+        auto contains_ci = [](std::string_view hay, std::string_view needle) noexcept {
+            if (needle.size() > hay.size()) return false;
+            for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+                bool ok = true;
+                for (size_t j = 0; j < needle.size(); ++j) {
+                    char a = hay[i + j], b = needle[j];
+                    if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+                    if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+                    if (a != b) { ok = false; break; }
+                }
+                if (ok) return true;
+            }
+            return false;
+        };
+        const bool tricky = (contains_ci(base_font, "mingliu") || contains_ci(base_font, "dfkai") ||
+                             contains_ci(base_font, "biaukai") || contains_ci(base_font, "huatian") ||
+                             contains_ci(base_font, "dlclishu") || contains_ci(base_font, "dlcyen") ||
+                             contains_ci(base_font, "dlchay") || contains_ci(base_font, "kaiu"));
+        if (tricky) {
+            uint32_t tcp = 0;
+            if (auto it = tounicode.find(code); it != tounicode.end()) tcp = it->second;
+            else if (kind == Kind::Type0 && !cid_ordering.empty() && cid > 0) tcp = cjk_cid_to_unicode(cid_ordering, cid);
+            else if (utf16_cmap) tcp = cid;
+            if (tcp > 0x7Fu) {
+                auto sr = lookup_system_glyph(base_font, tcp, vertical);
+                if (sr.found) {
+                    if (sr.advance_x > 1.0 && out.advance_x > 1.0 &&
+                        std::abs(sr.advance_x - out.advance_x) > 0.04 * out.advance_x) {
+                        double sx = std::clamp(out.advance_x / sr.advance_x, 0.5, 2.0);
+                        out.path.append(sr.path, Mat::scale(sx, 1.0));
+                    } else {
+                        out.path = std::move(sr.path);
+                    }
+                    out.valid = true;
+                    return out;
+                }
+            }
+        }
+    }
+
     // 1. Embedded TrueType
     if (!tt_data.empty() && tt_glyf_len > 0) {
         uint16_t gid = 0;
@@ -1537,17 +1883,20 @@ GlyphOutline Font::get_glyph(uint32_t code, uint32_t cid) const {
                 }
             }
         }
-        double s = 1000.0 / static_cast<double>(tt_units_per_em);
-        int budget = 8192;
-        std::unordered_set<uint16_t> active_gids;
-        if (extract_tt_glyph(*this, gid, Mat::scale(s, s), out.path, 0, budget, active_gids)) {
-            out.valid = true;
-            return out;
+        if (tt_num_glyphs > 1 || gid == 0) {
+            double s = 1000.0 / static_cast<double>(tt_units_per_em);
+            int budget = 8192;
+            std::unordered_set<uint16_t> active_gids;
+            if ((tt_num_glyphs > 1 || (code == 0 && cid == 0)) &&
+                extract_tt_glyph(*this, gid, Mat::scale(s, s), out.path, 0, budget, active_gids)) {
+                out.valid = true;
+                return out;
+            }
         }
     }
 
     // 2. Embedded CFF
-    if (cff.parsed) {
+    if (cff.parsed && !cff.charstrings.empty()) {
         uint16_t gid = 0;
         if (kind == Kind::Type0 || cff.is_cid) {
             if (auto it = cff.cid_to_gid.find(static_cast<uint16_t>(cid)); it != cff.cid_to_gid.end()) gid = it->second;
@@ -1556,11 +1905,15 @@ GlyphOutline Font::get_glyph(uint32_t code, uint32_t cid) const {
             if (!gname.empty()) {
                 if (auto it = cff.name_to_gid.find(gname); it != cff.name_to_gid.end()) gid = it->second;
             }
-            if (gid == 0 && code < cff.charstrings.size()) gid = static_cast<uint16_t>(code);
+            if (gid == 0 && gname != "space" && gname != "nbspace" && code < cff.charstrings.size()) {
+                gid = static_cast<uint16_t>(code);
+            }
         }
-        exec_type2_cs(*this, gid, out.path);
-        out.valid = true;
-        return out;
+        if (cff.charstrings.size() > 1 || (code == 0 && cid == 0)) {
+            exec_type2_cs(*this, gid, out.path);
+            out.valid = true;
+            return out;
+        }
     }
 
     // 3. Embedded Type 1
@@ -1574,9 +1927,10 @@ GlyphOutline Font::get_glyph(uint32_t code, uint32_t cid) const {
 
     // 4. Lazy mmap System Font Engine (macOS & Linux .ttf/.ttc + cmap-only Unicode fallback + synthetic diacritics)
     uint32_t cp = 0;
-    if (auto it = tounicode.find(code); it != tounicode.end()) cp = it->second;
-    else if (utf16_cmap) cp = cid;
-    else if (!gname.empty()) cp = glyph_name_to_unicode(gname);
+    if (auto it = tounicode.find(code); it != tounicode.end() && it->second != 0) cp = it->second;
+    if (cp == 0 && kind == Kind::Type0 && !cid_ordering.empty() && cid > 0) cp = cjk_cid_to_unicode(cid_ordering, cid);
+    if (cp == 0 && utf16_cmap) cp = cid;
+    if (cp == 0 && !gname.empty()) cp = glyph_name_to_unicode(gname);
     if (cp == 0) cp = (kind == Kind::Type0 && cid > 0x7Fu) ? cid : code;
 
     if (cp != 0) {
@@ -1631,9 +1985,16 @@ std::shared_ptr<Font> parse_font(pdf::Document& doc, const pdf::PdfObj& font_obj
         if (nm == "WinAnsiEncoding") init_winansi_encoding(f->code_to_name);
         else if (nm == "MacRomanEncoding") init_macroman_encoding(f->code_to_name);
         else if (nm == "StandardEncoding") init_standard_encoding(f->code_to_name);
-        else if (nm == "Identity-H") { f->identity_cmap = true; f->two_byte_codes = true; }
-        else if (nm == "Identity-V") { f->identity_cmap = true; f->two_byte_codes = true; f->vertical = true; }
-        else if (nm.contains("UTF16") || nm.contains("UCS2")) {
+        else if (nm == "Identity-H") {
+            f->identity_cmap = true; f->two_byte_codes = true;
+            f->cmap = get_predefined_cmap(nm);
+        } else if (nm == "Identity-V") {
+            f->identity_cmap = true; f->two_byte_codes = true; f->vertical = true;
+            f->cmap = get_predefined_cmap(nm);
+        } else if (auto pre = get_predefined_cmap(nm)) {
+            f->cmap = std::move(pre);
+            f->vertical = f->cmap->vertical;
+        } else if (nm.contains("UTF16") || nm.contains("UCS2")) {
             f->utf16_cmap = true;
             f->two_byte_codes = true;
             if (nm.ends_with("-V")) f->vertical = true;
@@ -1672,12 +2033,9 @@ std::shared_ptr<Font> parse_font(pdf::Document& doc, const pdf::PdfObj& font_obj
         }
     } else if (enc.is_stream()) {
         f->has_pdf_encoding = true;
-        // Custom CMap stream
-        auto dec = doc.decode_stream(*enc.stream, false, 16ULL * 1024 * 1024);
-        if (dec.ok) {
-            parse_cmap_stream(dec.data, f->cmap_to_cid, f->two_byte_codes);
-            std::string_view sv(reinterpret_cast<const char*>(dec.data.data()), dec.data.size());
-            if (sv.contains("/WMode 1")) f->vertical = true;
+        if (auto tbl = parse_cmap_table(doc, enc, 0)) {
+            f->cmap = tbl;
+            if (tbl->vertical) f->vertical = true;
         }
     }
 
@@ -1767,6 +2125,14 @@ std::shared_ptr<Font> parse_font(pdf::Document& doc, const pdf::PdfObj& font_obj
         if (df.is_array() && !df.arr->empty()) {
             pdf::PdfObj cidfont = doc.resolve((*df.arr)[0]);
             if (cidfont.is_dict()) {
+                pdf::PdfObj csi = doc.dict_get_resolved(cidfont, "CIDSystemInfo");
+                if (csi.is_dict()) {
+                    pdf::PdfObj reg = doc.dict_get_resolved(csi, "Registry");
+                    pdf::PdfObj ord = doc.dict_get_resolved(csi, "Ordering");
+                    if (reg.is_string() && ord.is_string()) {
+                        f->cid_ordering = reg.sval + "-" + ord.sval;
+                    }
+                }
                 double dw = doc.dict_get_resolved(cidfont, "DW").as_num(1000.0);
                 f->default_width = dw;
 
@@ -1854,8 +2220,16 @@ std::shared_ptr<Font> parse_font(pdf::Document& doc, const pdf::PdfObj& font_obj
     } else if (subtype != "Type3") {
         load_descriptor(doc.dict_get_resolved(obj, "FontDescriptor"));
         if (!f->tt_data.empty() && f->tt_glyf_len > 0) f->kind = Font::Kind::TrueType;
-        else if (f->cff.parsed) f->kind = Font::Kind::CFF;
-        else if (f->t1.parsed) {
+        else if (f->cff.parsed) {
+            f->kind = Font::Kind::CFF;
+            if (!has_base_encoding && f->cff.has_builtin_encoding) {
+                for (int c = 0; c < 256; ++c) {
+                    if (!has_diff_slot[c]) {
+                        f->code_to_name[c] = f->cff.encoding[c];
+                    }
+                }
+            }
+        } else if (f->t1.parsed) {
             f->kind = Font::Kind::Type1;
             // ISO 32000 §9.6.6.2: when PDF has no /BaseEncoding, use the embedded Type 1
             // font program's built-in /Encoding (preserving any explicit /Differences on top).

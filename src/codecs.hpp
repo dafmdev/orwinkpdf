@@ -34,6 +34,25 @@ DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform
 bool decode_ccitt(std::span<const uint8_t> input, const CcittParams& params,
                   std::vector<uint8_t>& out, size_t* out_consumed = nullptr);
 
+// Streaming row-by-row CCITT decoder (handles 144MP+ fax_gigante with < 64 KB RAM!)
+class CcittRowDecoder {
+public:
+    CcittRowDecoder() = default;
+    bool init(std::span<const uint8_t> input, const CcittParams& params);
+    bool next_row(uint8_t* out_row_bytes);
+private:
+    const uint8_t* data_ = nullptr;
+    size_t size_ = 0;
+    size_t bit_pos_ = 0;
+    CcittParams params_{};
+    int rows_done_ = 0;
+    int max_rows_ = 0;
+    size_t row_bytes_ = 0;
+    bool eof_ = false;
+    std::vector<uint8_t> ref_;
+    std::vector<uint8_t> cur_;
+};
+
 // JBIG2 (with optional JBIG2Globals)
 bool decode_jbig2(std::span<const uint8_t> input, std::span<const uint8_t> globals,
                   int expected_w, int expected_h, std::vector<uint8_t>& out_bits);

@@ -431,57 +431,167 @@ double standard14_width(std::string_view base_font, uint32_t code, std::string_v
     uint32_t cp = !gname.empty() ? agl_name_to_unicode(gname) : code;
     if (cp == 0) cp = code;
 
-    // Standard metric widths for ASCII 0x20..0x7E (Helvetica, Helvetica-Bold, Times-Roman, Times-Bold, Times-Italic)
-    if (cp >= 0x20 && cp <= 0x7E) {
-        static constexpr uint16_t HELV[95] = {
-            278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,
-            556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,
-            1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,
-            667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,
-            333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,
-            556,556,333,500,278,556,500,722,500,500,500,334,260,334,584
-        };
-        static constexpr uint16_t HELV_B[95] = {
-            278,333,474,556,556,889,722,238,333,333,389,584,278,333,278,278,
-            556,556,556,556,556,556,556,556,556,556,333,333,584,584,584,611,
-            975,722,722,722,722,667,611,778,722,278,556,722,611,833,722,778,
-            667,778,722,667,611,722,667,944,667,667,611,333,278,333,584,556,
-            333,556,611,556,611,556,333,611,611,278,278,556,278,889,611,611,
-            611,611,389,556,333,611,556,778,556,556,500,389,280,389,584
-        };
-        static constexpr uint16_t TIMES[95] = {
-            250,333,408,500,500,833,778,180,333,333,500,564,250,333,250,278,
-            500,500,500,500,500,500,500,500,500,500,278,278,564,564,564,444,
-            921,722,667,667,722,611,556,722,722,333,389,722,611,889,722,722,
-            556,722,667,556,611,722,722,944,722,722,611,333,278,333,469,500,
-            333,444,500,444,500,444,333,500,500,278,278,500,278,778,500,500,
-            500,500,333,389,278,500,500,722,500,500,444,480,200,480,541
-        };
-        static constexpr uint16_t TIMES_B[95] = {
-            250,333,555,500,500,1000,833,278,333,333,500,570,250,333,250,278,
-            500,500,500,500,500,500,500,500,500,500,333,333,570,570,570,500,
-            930,722,667,722,722,667,611,778,778,389,500,778,667,944,722,778,
-            611,778,722,556,667,722,722,1000,722,722,667,333,278,333,581,500,
-            333,500,556,444,556,444,333,500,556,278,333,556,278,833,556,500,
-            556,556,444,389,333,556,500,722,500,500,444,394,220,394,520
-        };
-        static constexpr uint16_t TIMES_I[95] = {
-            250,333,420,500,500,833,778,214,333,333,500,675,250,333,250,278,
-            500,500,500,500,500,500,500,500,500,500,333,333,675,675,675,500,
-            920,611,611,667,722,611,611,722,722,333,444,667,556,833,667,722,
-            611,722,611,500,556,722,611,833,611,556,556,389,278,389,422,500,
-            333,500,500,444,500,444,278,500,500,278,278,444,278,722,500,500,
-            500,500,389,389,278,500,444,667,444,444,389,400,275,400,541
-        };
-        size_t i = static_cast<size_t>(cp - 0x20);
-        if (base_font.starts_with("Helvetica-Bold")) return HELV_B[i];
-        if (base_font.starts_with("Helvetica") || base_font.starts_with("Arial")) {
-            return base_font.contains("Bold") ? HELV_B[i] : HELV[i];
+    // Official Adobe Symbol AFM widths (Greek + standard math symbols)
+    if (base_font == "Symbol") {
+        switch (cp) {
+        case 0x0020: return 250.0; case 0x0021: return 333.0; case 0x2200: return 713.0;
+        case 0x0023: return 500.0; case 0x2203: return 549.0; case 0x0025: return 833.0;
+        case 0x0026: return 778.0; case 0x220B: return 439.0; case 0x0028: return 333.0;
+        case 0x0029: return 333.0; case 0x2217: return 500.0; case 0x002B: return 549.0;
+        case 0x002C: return 250.0; case 0x2212: return 549.0; case 0x002E: return 250.0;
+        case 0x002F: return 278.0; case 0x003A: return 278.0; case 0x003B: return 278.0;
+        case 0x003C: return 549.0; case 0x003D: return 549.0; case 0x003E: return 549.0;
+        case 0x003F: return 444.0; case 0x2245: return 549.0;
+        case 0x0391: return 722.0; case 0x0392: return 667.0; case 0x03A7: return 722.0;
+        case 0x0394: return 612.0; case 0x2206: return 612.0; case 0x0395: return 611.0;
+        case 0x03A6: return 763.0; case 0x0393: return 603.0; case 0x0397: return 722.0;
+        case 0x0399: return 333.0; case 0x03D1: return 631.0; case 0x039A: return 722.0;
+        case 0x039B: return 686.0; case 0x039C: return 889.0; case 0x039D: return 722.0;
+        case 0x039F: return 722.0; case 0x03A0: return 768.0; case 0x0398: return 741.0;
+        case 0x03A1: return 556.0; case 0x03A3: return 592.0; case 0x03A4: return 611.0;
+        case 0x03A5: return 690.0; case 0x03C2: return 439.0; case 0x03A9: return 768.0;
+        case 0x2126: return 768.0; case 0x039E: return 645.0; case 0x03A8: return 795.0;
+        case 0x0396: return 611.0;
+        case 0x03B1: return 631.0; case 0x03B2: return 549.0; case 0x03C7: return 549.0;
+        case 0x03B4: return 494.0; case 0x03B5: return 439.0; case 0x03C6: return 521.0;
+        case 0x03D5: return 521.0; case 0x03B3: return 411.0; case 0x03B7: return 603.0;
+        case 0x03B9: return 329.0; case 0x03BA: return 549.0; case 0x03BB: return 549.0;
+        case 0x03BC: return 576.0; case 0x00B5: return 576.0; case 0x03BD: return 521.0;
+        case 0x03BF: return 549.0; case 0x03C0: return 549.0; case 0x03B8: return 521.0;
+        case 0x03C1: return 549.0; case 0x03C3: return 603.0; case 0x03C4: return 439.0;
+        case 0x03C5: return 576.0; case 0x03D6: return 713.0; case 0x03C9: return 686.0;
+        case 0x03BE: return 493.0; case 0x03C8: return 686.0; case 0x03B6: return 494.0;
+        case 0x2264: return 549.0; case 0x221E: return 713.0; case 0x00B1: return 549.0;
+        case 0x2265: return 549.0; case 0x00D7: return 549.0; case 0x2202: return 494.0;
+        case 0x2260: return 549.0; case 0x2261: return 549.0; case 0x2248: return 549.0;
+        case 0x2211: return 713.0; case 0x222B: return 274.0; case 0x221A: return 549.0;
+        default: break;
         }
-        if (base_font.starts_with("Times")) {
-            if (base_font.contains("Bold")) return TIMES_B[i];
-            if (base_font.contains("Italic")) return TIMES_I[i];
-            return TIMES[i];
+        if (cp >= '0' && cp <= '9') return 500.0;
+    }
+
+    // Identify Helvetica/Arial vs Times family variant
+    int fam = -1; // 0=Helv, 1=HelvB, 2=Times, 3=TimesB, 4=TimesI, 5=TimesBI
+    if (base_font.starts_with("Helvetica-Bold")) fam = 1;
+    else if (base_font.starts_with("Helvetica") || base_font.starts_with("Arial")) {
+        fam = base_font.contains("Bold") ? 1 : 0;
+    } else if (base_font.starts_with("Times")) {
+        bool b = base_font.contains("Bold");
+        bool it = base_font.contains("Italic") || base_font.contains("Oblique");
+        fam = (b && it) ? 5 : (b ? 3 : (it ? 4 : 2));
+    }
+
+    if (fam >= 0) {
+        // Official Adobe AFM widths for non-ASCII ligatures & special Latin-1 characters
+        auto pick6 = [&](double h, double hb, double t, double tb, double ti, double tbi) -> double {
+            static constexpr int idx_map[6] = {0, 1, 2, 3, 4, 5};
+            (void)idx_map;
+            switch (fam) {
+            case 0: return h; case 1: return hb; case 2: return t;
+            case 3: return tb; case 4: return ti; default: return tbi;
+            }
+        };
+        uint32_t mapped_cp = cp;
+        switch (cp) {
+        case 0xFB01: return pick6(500, 611, 556, 556, 500, 556); // fi
+        case 0xFB02: return pick6(500, 611, 556, 556, 500, 556); // fl
+        case 0x00DF: return pick6(611, 611, 500, 556, 500, 500); // germandbls ß
+        case 0x00E6: return pick6(889, 889, 667, 722, 667, 722); // ae æ
+        case 0x00C6: return pick6(1000, 1000, 889, 1000, 889, 944); // AE Æ
+        case 0x0153: return pick6(944, 944, 722, 722, 667, 722); // oe œ
+        case 0x0152: return pick6(1000, 1000, 889, 1000, 944, 944); // OE Œ
+        case 0x00F8: return pick6(611, 611, 500, 500, 500, 500); // oslash ø
+        case 0x00D8: return pick6(778, 778, 722, 778, 722, 722); // Oslash Ø
+        case 0x00C0: case 0x00C1: case 0x00C2: case 0x00C3: case 0x00C4: case 0x00C5: mapped_cp = 'A'; break;
+        case 0x00C7: mapped_cp = 'C'; break;
+        case 0x00C8: case 0x00C9: case 0x00CA: case 0x00CB: mapped_cp = 'E'; break;
+        case 0x00CC: case 0x00CD: case 0x00CE: case 0x00CF: mapped_cp = 'I'; break;
+        case 0x00D0: mapped_cp = 'D'; break;
+        case 0x00D1: mapped_cp = 'N'; break;
+        case 0x00D2: case 0x00D3: case 0x00D4: case 0x00D5: case 0x00D6: mapped_cp = 'O'; break;
+        case 0x00D9: case 0x00DA: case 0x00DB: case 0x00DC: mapped_cp = 'U'; break;
+        case 0x00DD: case 0x0178: mapped_cp = 'Y'; break;
+        case 0x0160: mapped_cp = 'S'; break;
+        case 0x017D: mapped_cp = 'Z'; break;
+        case 0x00E0: case 0x00E1: case 0x00E2: case 0x00E3: case 0x00E4: case 0x00E5: mapped_cp = 'a'; break;
+        case 0x00E7: mapped_cp = 'c'; break;
+        case 0x00E8: case 0x00E9: case 0x00EA: case 0x00EB: mapped_cp = 'e'; break;
+        case 0x00EC: case 0x00ED: case 0x00EE: case 0x00EF: mapped_cp = 'i'; break;
+        case 0x00F1: mapped_cp = 'n'; break;
+        case 0x00F2: case 0x00F3: case 0x00F4: case 0x00F5: case 0x00F6: mapped_cp = 'o'; break;
+        case 0x00F9: case 0x00FA: case 0x00FB: case 0x00FC: mapped_cp = 'u'; break;
+        case 0x00FD: case 0x00FF: mapped_cp = 'y'; break;
+        case 0x0161: mapped_cp = 's'; break;
+        case 0x017E: mapped_cp = 'z'; break;
+        case 0x2013: return pick6(556, 556, 500, 500, 500, 500); // endash
+        case 0x2014: return pick6(1000, 1000, 1000, 1000, 1000, 1000); // emdash
+        case 0x2018: case 0x2019: return pick6(222, 278, 333, 333, 333, 333);
+        case 0x201C: case 0x201D: return pick6(333, 500, 444, 500, 556, 556);
+        case 0x2022: return pick6(350, 350, 350, 350, 350, 350); // bullet
+        case 0x2026: return pick6(1000, 1000, 1000, 1000, 889, 1000); // ellipsis
+        case 0x00A0: mapped_cp = ' '; break;
+        default: break;
+        }
+
+        // Standard metric widths for ASCII 0x20..0x7E
+        if (mapped_cp >= 0x20 && mapped_cp <= 0x7E) {
+            static constexpr uint16_t HELV[95] = {
+                278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,
+                556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,
+                1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,
+                667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,
+                333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,
+                556,556,333,500,278,556,500,722,500,500,500,334,260,334,584
+            };
+            static constexpr uint16_t HELV_B[95] = {
+                278,333,474,556,556,889,722,238,333,333,389,584,278,333,278,278,
+                556,556,556,556,556,556,556,556,556,556,333,333,584,584,584,611,
+                975,722,722,722,722,667,611,778,722,278,556,722,611,833,722,778,
+                667,778,722,667,611,722,667,944,667,667,611,333,278,333,584,556,
+                333,556,611,556,611,556,333,611,611,278,278,556,278,889,611,611,
+                611,611,389,556,333,611,556,778,556,556,500,389,280,389,584
+            };
+            static constexpr uint16_t TIMES[95] = {
+                250,333,408,500,500,833,778,180,333,333,500,564,250,333,250,278,
+                500,500,500,500,500,500,500,500,500,500,278,278,564,564,564,444,
+                921,722,667,667,722,611,556,722,722,333,389,722,611,889,722,722,
+                556,722,667,556,611,722,722,944,722,722,611,333,278,333,469,500,
+                333,444,500,444,500,444,333,500,500,278,278,500,278,778,500,500,
+                500,500,333,389,278,500,500,722,500,500,444,480,200,480,541
+            };
+            static constexpr uint16_t TIMES_B[95] = {
+                250,333,555,500,500,1000,833,278,333,333,500,570,250,333,250,278,
+                500,500,500,500,500,500,500,500,500,500,333,333,570,570,570,500,
+                930,722,667,722,722,667,611,778,778,389,500,778,667,944,722,778,
+                611,778,722,556,667,722,722,1000,722,722,667,333,278,333,581,500,
+                333,500,556,444,556,444,333,500,556,278,333,556,278,833,556,500,
+                556,556,444,389,333,556,500,722,500,500,444,394,220,394,520
+            };
+            static constexpr uint16_t TIMES_I[95] = {
+                250,333,420,500,500,833,778,214,333,333,500,675,250,333,250,278,
+                500,500,500,500,500,500,500,500,500,500,333,333,675,675,675,500,
+                920,611,611,667,722,611,611,722,722,333,444,667,556,833,667,722,
+                611,722,611,500,556,722,611,833,611,556,556,389,278,389,422,500,
+                333,500,500,444,500,444,278,500,500,278,278,444,278,722,500,500,
+                500,500,389,389,278,500,444,667,444,444,389,400,275,400,541
+            };
+            static constexpr uint16_t TIMES_BI[95] = {
+                250,389,555,500,500,833,778,278,333,333,500,570,250,333,250,278,
+                500,500,500,500,500,500,500,500,500,500,333,333,570,570,570,500,
+                832,667,667,667,722,667,667,722,778,389,500,667,611,889,722,722,
+                611,722,667,556,611,722,667,889,667,611,611,333,278,333,570,500,
+                333,500,500,444,500,444,333,500,556,278,278,500,278,778,556,500,
+                500,500,389,389,278,556,444,667,500,444,389,348,220,348,570
+            };
+            size_t i = static_cast<size_t>(mapped_cp - 0x20);
+            switch (fam) {
+            case 0: return HELV[i];
+            case 1: return HELV_B[i];
+            case 2: return TIMES[i];
+            case 3: return TIMES_B[i];
+            case 4: return TIMES_I[i];
+            default: return TIMES_BI[i];
+            }
         }
     }
 

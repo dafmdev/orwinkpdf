@@ -105,7 +105,7 @@ struct JpegBitReader {
     }
 
     inline int get_bits(int n) noexcept {
-        if (n == 0) return 0;
+        if (n <= 0 || n > 16) return 0;
         if (nbits < n) refill();
         if (nbits < n) {
             int avail = nbits;
@@ -144,7 +144,7 @@ struct JpegBitReader {
     }
 
     static inline int extend(int v, int t) noexcept {
-        if (t <= 0) return 0;
+        if (t <= 0 || t > 16) return 0;
         int vt = 1 << (t - 1);
         return (v < vt) ? (v + (-1 << t) + 1) : v;
     }
@@ -179,7 +179,8 @@ void idct_8x8(const int32_t coeff[64], const uint16_t qt[64], uint8_t out[64]) n
         for (int y = 0; y < 8; ++y) {
             float s = 0.0f;
             for (int v = 0; v < 8; ++v) s += tmp[v * 8 + x] * COS_TAB[v][y];
-            int val = static_cast<int>(std::floor(s + 128.5f));
+            float sc = std::isfinite(s) ? std::clamp(s + 128.5f, 0.0f, 255.0f) : 0.0f;
+            int val = static_cast<int>(std::floor(sc));
             out[y * 8 + x] = static_cast<uint8_t>(std::clamp(val, 0, 255));
         }
     }
@@ -221,6 +222,7 @@ DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform
     std::vector<Comp> comps;
     int width = 0, height = 0, max_h = 1, max_v = 1;
     int mcu_w = 0, mcu_h = 0;
+    bool has_decoded_scan = false;
 
     auto read_u16 = [&](size_t p) -> uint16_t {
         return static_cast<uint16_t>((input[p] << 8) | input[p + 1]);
@@ -292,8 +294,9 @@ DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform
             height = read_u16(seg_start + 1);
             width = read_u16(seg_start + 3);
             int ncomp = input[seg_start + 5];
+            const uint64_t max_px = dc_only ? 1'000'000'000ULL : 200'000'000ULL;
             if (width <= 0 || height <= 0 || width > 65535 || height > 65535 ||
-                static_cast<uint64_t>(width) * height > 200'000'000ULL ||
+                static_cast<uint64_t>(width) * height > max_px ||
                 (ncomp != 1 && ncomp != 3 && ncomp != 4) ||
                 seg_start + 6 + static_cast<size_t>(ncomp) * 3 > seg_end) {
                 return img;
@@ -311,16 +314,24 @@ DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform
             }
             mcu_w = (width + max_h * 8 - 1) / (max_h * 8);
             mcu_h = (height + max_v * 8 - 1) / (max_v * 8);
+            const size_t blk_stride = (dc_only && width >= 16 && height >= 16) ? 1 : 64;
+            uint64_t total_coeffs = 0;
+            for (const auto& c : comps) {
+                total_coeffs += static_cast<uint64_t>(mcu_w * c.h) * static_cast<uint64_t>(mcu_h * c.v) * blk_stride;
+            }
+            // Cap total coefficient buffer at 256 MB (64M int32) before entropy decoding
+            if (total_coeffs > 64'000'000ULL) return img;
             for (auto& c : comps) {
                 c.blocks_w = mcu_w * c.h;
                 c.blocks_h = mcu_h * c.v;
-                c.coeffs.assign(static_cast<size_t>(c.blocks_w) * c.blocks_h * 64, 0);
+                c.coeffs.assign(static_cast<size_t>(c.blocks_w) * c.blocks_h * blk_stride, 0);
             }
         } else if (m == 0xDA) { // SOS
-            if (comps.empty() || seg_end - seg_start < 4) return img;
+            if (comps.empty() || seg_end - seg_start < 4) { if (has_decoded_scan) break; return img; }
             int ns = input[seg_start];
-            if (seg_start + 1 + static_cast<size_t>(ns) * 2 + 3 > seg_end) return img;
+            if (seg_start + 1 + static_cast<size_t>(ns) * 2 + 3 > seg_end) { if (has_decoded_scan) break; return img; }
             std::vector<int> scan_comps;
+            bool bad_tbl = false;
             for (int i = 0; i < ns; ++i) {
                 int cid = input[seg_start + 1 + i * 2];
                 uint8_t td_ta = input[seg_start + 2 + i * 2];
@@ -328,19 +339,26 @@ DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform
                     if (comps[k].id == cid) {
                         int td = (td_ta >> 4) & 0xF;
                         int ta = td_ta & 0xF;
-                        if (td >= 4 || ta >= 4) return img;
+                        if (td >= 4 || ta >= 4) { bad_tbl = true; break; }
                         comps[k].dc_id = td;
                         comps[k].ac_id = ta;
                         scan_comps.push_back(static_cast<int>(k));
                         break;
                     }
                 }
+                if (bad_tbl) break;
             }
+            if (bad_tbl) { if (has_decoded_scan) break; return img; }
             size_t sp = seg_start + 1 + static_cast<size_t>(ns) * 2;
             int ss = input[sp];
             int se = input[sp + 1];
             int ah = (input[sp + 2] >> 4) & 0xF;
             int al = input[sp + 2] & 0xF;
+            if (ss > 63 || se > 63 || ss > se || (progressive && ss == 0 && se != 0) ||
+                (progressive && ss > 0 && scan_comps.size() != 1) || al > 13) {
+                if (has_decoded_scan) break;
+                return img;
+            }
 
             // When dc_only is requested on a progressive JPEG, AC scans (ss > 0) do not affect DC!
             if (dc_only && progressive && ss > 0) {
@@ -364,6 +382,14 @@ DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform
 
             auto handle_restart = [&]() {
                 if (restart_interval > 0 && mcu_done > 0 && (mcu_done % restart_interval) == 0) {
+                    // Preserve prefetched non-RST markers (e.g. SOS/EOI) so outer loop can rewind cleanly
+                    if (br.hit_marker && !(br.marker >= 0xD0 && br.marker <= 0xD7)) {
+                        br.bitbuf = 0;
+                        br.nbits = 0;
+                        for (auto& c : comps) c.dc_pred = 0;
+                        eobrun = 0;
+                        return;
+                    }
                     // Advance past RSTm marker
                     if (!br.hit_marker) {
                         while (br.pos + 1 < br.size && !(br.data[br.pos] == 0xFF && br.data[br.pos + 1] >= 0xD0 && br.data[br.pos + 1] <= 0xD7)) {
@@ -377,13 +403,15 @@ DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform
                 }
             };
 
+            const bool dc_compact = (dc_only && width >= 16 && height >= 16);
+            const size_t blk_stride = dc_compact ? 1 : 64;
             auto decode_block = [&](Comp& c, int32_t* blk) {
                 if (!progressive) {
                     // Baseline / Sequential
                     int t = br.decode_huff(dc_huff[c.dc_id]);
-                    if (t < 0) return;
+                    if (t < 0 || t > 15) return;
                     int diff = (t > 0) ? JpegBitReader::extend(br.get_bits(t), t) : 0;
-                    c.dc_pred += diff;
+                    c.dc_pred = static_cast<int>(std::clamp<int64_t>(static_cast<int64_t>(c.dc_pred) + diff, -32768, 32767));
                     blk[0] = c.dc_pred;
                     for (int k = 1; k < 64; ) {
                         int rs = br.decode_huff(ac_huff[c.ac_id]);
@@ -396,7 +424,8 @@ DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform
                         }
                         k += run;
                         if (k >= 64) break;
-                        blk[ZIGZAG[k]] = JpegBitReader::extend(br.get_bits(sz), sz);
+                        int32_t val = JpegBitReader::extend(br.get_bits(sz), sz);
+                        if (!dc_compact) blk[ZIGZAG[k]] = val;
                         ++k;
                     }
                 } else {
@@ -404,10 +433,10 @@ DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform
                     if (ss == 0 && se == 0) {
                         if (ah == 0) {
                             int t = br.decode_huff(dc_huff[c.dc_id]);
-                            if (t < 0) return;
+                            if (t < 0 || t > 15) return;
                             int diff = (t > 0) ? JpegBitReader::extend(br.get_bits(t), t) : 0;
-                            c.dc_pred += diff;
-                            blk[0] = c.dc_pred << al;
+                            c.dc_pred = static_cast<int>(std::clamp<int64_t>(static_cast<int64_t>(c.dc_pred) + diff, -32768, 32767));
+                            blk[0] = static_cast<int32_t>(static_cast<uint32_t>(c.dc_pred) << al);
                         } else {
                             if (br.get_bits(1)) blk[0] |= (1 << al);
                         }
@@ -492,7 +521,7 @@ DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform
                 for (int by = 0; by < bh; ++by) {
                     for (int bx = 0; bx < bw; ++bx) {
                         handle_restart();
-                        decode_block(c, c.coeffs.data() + (static_cast<size_t>(by) * c.blocks_w + bx) * 64);
+                        decode_block(c, c.coeffs.data() + (static_cast<size_t>(by) * c.blocks_w + bx) * blk_stride);
                         ++mcu_done;
                     }
                 }
@@ -507,7 +536,7 @@ DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform
                                 for (int hx = 0; hx < c.h; ++hx) {
                                     int bx = mx * c.h + hx;
                                     int by = my * c.v + vy;
-                                    decode_block(c, c.coeffs.data() + (static_cast<size_t>(by) * c.blocks_w + bx) * 64);
+                                    decode_block(c, c.coeffs.data() + (static_cast<size_t>(by) * c.blocks_w + bx) * blk_stride);
                                 }
                             }
                         }
@@ -516,6 +545,7 @@ DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform
                 }
             }
 
+            has_decoded_scan = true;
             // Rewind 2 bytes if reader stopped on a marker so outer loop sees it
             if (br.hit_marker && br.pos >= 2) pos = br.pos - 2;
             else pos = br.pos;
@@ -534,10 +564,10 @@ DecodedImage decode_jpeg(std::span<const uint8_t> input, int pdf_color_transform
             c.pixels.resize(static_cast<size_t>(c.blocks_w) * c.blocks_h);
             const float scale = static_cast<float>(qtabs[c.qid][0]) * 0.125f;
             auto do_dc_row = [&](size_t by) {
-                const int32_t* row_c = c.coeffs.data() + by * static_cast<size_t>(c.blocks_w) * 64;
+                const int32_t* row_c = c.coeffs.data() + by * static_cast<size_t>(c.blocks_w);
                 uint8_t* dst = c.pixels.data() + by * static_cast<size_t>(c.blocks_w);
                 for (int bx = 0; bx < c.blocks_w; ++bx) {
-                    int val = static_cast<int>(std::floor(static_cast<float>(row_c[bx * 64]) * scale + 128.5f));
+                    int val = static_cast<int>(std::floor(static_cast<float>(row_c[bx]) * scale + 128.5f));
                     dst[bx] = clamp_u8(val);
                 }
             };

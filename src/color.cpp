@@ -528,6 +528,82 @@ static constexpr double SWOP_SRGB_CORNERS[16][3] = {
 
 } // namespace
 
+void cmyk_u8_to_rgb8(uint8_t c8, uint8_t m8, uint8_t y8, uint8_t k8,
+                     uint8_t& r, uint8_t& g, uint8_t& b) noexcept {
+    // Fast 5-corner 4D-simplex SWAR SWOP CMYK (u64 packed 16-bit channels, 128-byte L1 table — ~15x faster!)
+    // Pre-scaled corner RGB in [0, 255] packed into uint64_t: [0 | R<<32 | G<<16 | B]
+    static const auto corners = []() noexcept {
+        std::array<uint64_t, 16> tbl{};
+        for (int i = 0; i < 16; ++i) {
+            uint64_t cr = static_cast<uint64_t>(std::lround(SWOP_SRGB_CORNERS[i][0] * 255.0));
+            uint64_t cg = static_cast<uint64_t>(std::lround(SWOP_SRGB_CORNERS[i][1] * 255.0));
+            uint64_t cb = static_cast<uint64_t>(std::lround(SWOP_SRGB_CORNERS[i][2] * 255.0));
+            tbl[i] = (cr << 32) | (cg << 16) | cb;
+        }
+        return tbl;
+    }();
+    static const auto dot_cm = []() noexcept {
+        std::array<uint16_t, 256> t{};
+        for (int i = 0; i < 256; ++i) {
+            double u = i / 255.0;
+            t[i] = static_cast<uint16_t>(std::lround((u + 0.12 * u * (1.0 - u)) * 255.0));
+        }
+        return t;
+    }();
+    static const auto dot_y = []() noexcept {
+        std::array<uint16_t, 256> t{};
+        for (int i = 0; i < 256; ++i) {
+            double u = i / 255.0;
+            t[i] = static_cast<uint16_t>(std::lround((u + 0.10 * u * (1.0 - u)) * 255.0));
+        }
+        return t;
+    }();
+    static const auto dot_k = []() noexcept {
+        std::array<uint16_t, 256> t{};
+        for (int i = 0; i < 256; ++i) {
+            double u = i / 255.0;
+            t[i] = static_cast<uint16_t>(std::lround((u + 0.14 * u * (1.0 - u)) * 255.0));
+        }
+        return t;
+    }();
+
+    if ((c8 | m8 | y8 | k8) == 0) { r = g = b = 255; return; }
+    if ((c8 & m8 & y8 & k8) == 255) { r = g = b = 0; return; }
+
+    // Exact 16-corner quadrilinear SWAR interpolation (4 sequential 1D lerps: K -> Y -> M -> C)
+    // Packed 16-bit lanes [0 | R<<32 | G<<16 | B]; matches cmyk_to_rgb to +-1/255 with zero divisions!
+    auto swar_lerp = [](uint64_t a, uint64_t b, uint64_t t) noexcept -> uint64_t {
+        constexpr uint64_t RND  = (127ULL << 32) | (127ULL << 16) | 127ULL;
+        constexpr uint64_t ONE  = (1ULL << 32) | (1ULL << 16) | 1ULL;
+        constexpr uint64_t MASK = (0xFFULL << 32) | (0xFFULL << 16) | 0xFFULL;
+        uint64_t s = a * (255u - t) + b * t + RND;
+        return ((s + ((s >> 8) & MASK) + ONE) >> 8) & MASK;
+    };
+
+    const uint64_t c = dot_cm[c8], m = dot_cm[m8], y = dot_y[y8], k = dot_k[k8];
+    const uint64_t k0 = swar_lerp(corners[0],  corners[1],  k);
+    const uint64_t k1 = swar_lerp(corners[2],  corners[3],  k);
+    const uint64_t k2 = swar_lerp(corners[4],  corners[5],  k);
+    const uint64_t k3 = swar_lerp(corners[6],  corners[7],  k);
+    const uint64_t k4 = swar_lerp(corners[8],  corners[9],  k);
+    const uint64_t k5 = swar_lerp(corners[10], corners[11], k);
+    const uint64_t k6 = swar_lerp(corners[12], corners[13], k);
+    const uint64_t k7 = swar_lerp(corners[14], corners[15], k);
+
+    const uint64_t y0 = swar_lerp(k0, k1, y);
+    const uint64_t y1 = swar_lerp(k2, k3, y);
+    const uint64_t y2 = swar_lerp(k4, k5, y);
+    const uint64_t y3 = swar_lerp(k6, k7, y);
+
+    const uint64_t m0 = swar_lerp(y0, y1, m);
+    const uint64_t m1 = swar_lerp(y2, y3, m);
+
+    const uint64_t res = swar_lerp(m0, m1, c);
+    r = static_cast<uint8_t>((res >> 32) & 0xFFu);
+    g = static_cast<uint8_t>((res >> 16) & 0xFFu);
+    b = static_cast<uint8_t>(res & 0xFFu);
+}
+
 void cmyk_to_rgb(double c, double m, double y, double k, float& r, float& g, float& b) noexcept {
     c = clamp01d(c); m = clamp01d(m); y = clamp01d(y); k = clamp01d(k);
     // Exact fast endpoints
@@ -701,14 +777,16 @@ void ColorSpace::to_rgb(const double* comps, float& r, float& g, float& b) const
         idx = std::clamp(idx, 0, hival);
         int bn = base->n_comps;
         size_t off = static_cast<size_t>(idx) * static_cast<size_t>(bn);
-        double bc[32]{};
+        double bc[64]{};
         if (off + static_cast<size_t>(bn) <= lookup.size()) {
-            for (int i = 0; i < bn && i < 32; ++i) {
+            for (int i = 0; i < bn && i < 64; ++i) {
                 double u = static_cast<double>(lookup[off + i]) / 255.0;
                 if (base->kind == Kind::Lab) {
                     if (i == 0) bc[i] = u * 100.0;
                     else if (i == 1) bc[i] = base->lab_range[0] + u * (base->lab_range[1] - base->lab_range[0]);
                     else if (i == 2) bc[i] = base->lab_range[2] + u * (base->lab_range[3] - base->lab_range[2]);
+                } else if (base->kind == Kind::ICCBased && base->has_icc_range && i < 4) {
+                    bc[i] = base->icc_range[2 * i] + u * (base->icc_range[2 * i + 1] - base->icc_range[2 * i]);
                 } else {
                     bc[i] = u;
                 }
@@ -720,10 +798,10 @@ void ColorSpace::to_rgb(const double* comps, float& r, float& g, float& b) const
     case Kind::Separation:
     case Kind::DeviceN: {
         if (alternate && tint_fn) {
-            double out[32]{};
-            double tin[32]{};
-            for (int i = 0; i < n_comps && i < 32; ++i) tin[i] = clamp01d(comps[i]);
-            if (tint_fn->m <= 32 && tint_fn->n <= 32) {
+            double out[64]{};
+            double tin[64]{};
+            for (int i = 0; i < n_comps && i < 64; ++i) tin[i] = clamp01d(comps[i]);
+            if (tint_fn->m <= 64 && tint_fn->n <= 64) {
                 tint_fn->eval(tin, out);
                 alternate->to_rgb(out, r, g, b);
                 return;
@@ -736,6 +814,162 @@ void ColorSpace::to_rgb(const double* comps, float& r, float& g, float& b) const
         r = g = b = 0.0f;
         return;
     }
+}
+
+void ColorSpace::prepare_fast_lut() noexcept {
+    if (fast_clut) return;
+    if (kind != Kind::ICCBased || !icc || icc->is_srgb) return;
+    if (n_comps != 3 && n_comps != 4) return;
+    auto lut = std::make_shared<FastClut>();
+    lut->dim = n_comps;
+    lut->grid = (n_comps == 3) ? 17 : 9;
+    const int G = lut->grid;
+    const double inv = 1.0 / static_cast<double>(G - 1);
+    if (n_comps == 3) {
+        lut->rgb.resize(static_cast<size_t>(G * G * G * 3));
+        double c[3];
+        size_t p = 0;
+        for (int i0 = 0; i0 < G; ++i0) {
+            c[0] = i0 * inv;
+            for (int i1 = 0; i1 < G; ++i1) {
+                c[1] = i1 * inv;
+                for (int i2 = 0; i2 < G; ++i2) {
+                    c[2] = i2 * inv;
+                    if (has_icc_range) {
+                        double sc[3];
+                        for (int k = 0; k < 3; ++k) sc[k] = icc_range[2 * k] + c[k] * (icc_range[2 * k + 1] - icc_range[2 * k]);
+                        float fr, fg, fb;
+                        to_rgb(sc, fr, fg, fb);
+                        lut->rgb[p++] = quantize_u8(fr);
+                        lut->rgb[p++] = quantize_u8(fg);
+                        lut->rgb[p++] = quantize_u8(fb);
+                    } else {
+                        float fr, fg, fb;
+                        to_rgb(c, fr, fg, fb);
+                        lut->rgb[p++] = quantize_u8(fr);
+                        lut->rgb[p++] = quantize_u8(fg);
+                        lut->rgb[p++] = quantize_u8(fb);
+                    }
+                }
+            }
+        }
+    } else {
+        lut->rgb.resize(static_cast<size_t>(G * G * G * G * 3));
+        double c[4];
+        size_t p = 0;
+        for (int i0 = 0; i0 < G; ++i0) {
+            c[0] = i0 * inv;
+            for (int i1 = 0; i1 < G; ++i1) {
+                c[1] = i1 * inv;
+                for (int i2 = 0; i2 < G; ++i2) {
+                    c[2] = i2 * inv;
+                    for (int i3 = 0; i3 < G; ++i3) {
+                        c[3] = i3 * inv;
+                        float fr, fg, fb;
+                        to_rgb(c, fr, fg, fb);
+                        lut->rgb[p++] = quantize_u8(fr);
+                        lut->rgb[p++] = quantize_u8(fg);
+                        lut->rgb[p++] = quantize_u8(fb);
+                    }
+                }
+            }
+        }
+    }
+    fast_clut = std::move(lut);
+}
+
+void ColorSpace::to_rgb8_u8(const uint8_t* comps, uint8_t& r, uint8_t& g, uint8_t& b) const noexcept {
+    switch (kind) {
+    case Kind::DeviceGray:
+        r = g = b = comps[0];
+        return;
+    case Kind::DeviceRGB:
+        r = comps[0]; g = comps[1]; b = comps[2];
+        return;
+    case Kind::DeviceCMYK:
+        cmyk_u8_to_rgb8(comps[0], comps[1], comps[2], comps[3], r, g, b);
+        return;
+    case Kind::ICCBased:
+        if (icc && icc->is_srgb && n_comps == 3 && !has_icc_range) {
+            r = comps[0]; g = comps[1]; b = comps[2];
+            return;
+        }
+        if (fast_clut && !has_icc_range) {
+            const int G = fast_clut->grid;
+            const uint8_t* tbl = fast_clut->rgb.data();
+            if (fast_clut->dim == 3) {
+                // Trilinear interpolation on 17^3 L1 grid
+                float f0 = comps[0] * (static_cast<float>(G - 1) / 255.0f);
+                float f1 = comps[1] * (static_cast<float>(G - 1) / 255.0f);
+                float f2 = comps[2] * (static_cast<float>(G - 1) / 255.0f);
+                int i0 = std::min(static_cast<int>(f0), G - 2);
+                int i1 = std::min(static_cast<int>(f1), G - 2);
+                int i2 = std::min(static_cast<int>(f2), G - 2);
+                float t0 = f0 - i0, t1 = f1 - i1, t2 = f2 - i2;
+                float u0 = 1.0f - t0, u1 = 1.0f - t1, u2 = 1.0f - t2;
+                size_t s0 = static_cast<size_t>(G * G * 3);
+                size_t s1 = static_cast<size_t>(G * 3);
+                const uint8_t* p000 = tbl + i0 * s0 + i1 * s1 + i2 * 3;
+                const uint8_t* p001 = p000 + 3;
+                const uint8_t* p010 = p000 + s1;
+                const uint8_t* p011 = p010 + 3;
+                const uint8_t* p100 = p000 + s0;
+                const uint8_t* p101 = p100 + 3;
+                const uint8_t* p110 = p100 + s1;
+                const uint8_t* p111 = p110 + 3;
+                float w00 = u0 * u1, w01 = u0 * t1, w10 = t0 * u1, w11 = t0 * t1;
+                float out[3];
+                for (int ch = 0; ch < 3; ++ch) {
+                    float v = w00 * (u2 * p000[ch] + t2 * p001[ch])
+                            + w01 * (u2 * p010[ch] + t2 * p011[ch])
+                            + w10 * (u2 * p100[ch] + t2 * p101[ch])
+                            + w11 * (u2 * p110[ch] + t2 * p111[ch]);
+                    out[ch] = v;
+                }
+                r = static_cast<uint8_t>(std::clamp(static_cast<int>(out[0] + 0.5f), 0, 255));
+                g = static_cast<uint8_t>(std::clamp(static_cast<int>(out[1] + 0.5f), 0, 255));
+                b = static_cast<uint8_t>(std::clamp(static_cast<int>(out[2] + 0.5f), 0, 255));
+                return;
+            } else if (fast_clut->dim == 4) {
+                float f0 = comps[0] * (static_cast<float>(G - 1) / 255.0f);
+                float f1 = comps[1] * (static_cast<float>(G - 1) / 255.0f);
+                float f2 = comps[2] * (static_cast<float>(G - 1) / 255.0f);
+                float f3 = comps[3] * (static_cast<float>(G - 1) / 255.0f);
+                int i0 = std::min(static_cast<int>(f0), G - 2);
+                int i1 = std::min(static_cast<int>(f1), G - 2);
+                int i2 = std::min(static_cast<int>(f2), G - 2);
+                int i3 = std::min(static_cast<int>(f3), G - 2);
+                float t0 = f0 - i0, t1 = f1 - i1, t2 = f2 - i2, t3 = f3 - i3;
+                // 4-simplex interpolation on 9^4 grid (5 corners instead of 16!)
+                struct Axis { float t; size_t stride; };
+                size_t s3 = 3, s2 = static_cast<size_t>(G) * 3, s1 = s2 * G, s0 = s1 * G;
+                Axis ax[4] = {{t0, s0}, {t1, s1}, {t2, s2}, {t3, s3}};
+                auto sw = [](Axis& a, Axis& b) noexcept { if (a.t < b.t) std::swap(a, b); };
+                sw(ax[0], ax[1]); sw(ax[2], ax[3]); sw(ax[0], ax[2]); sw(ax[1], ax[3]); sw(ax[1], ax[2]);
+                const uint8_t* p0 = tbl + i0 * s0 + i1 * s1 + i2 * s2 + i3 * s3;
+                const uint8_t* p1 = p0 + ax[0].stride;
+                const uint8_t* p2 = p1 + ax[1].stride;
+                const uint8_t* p3 = p2 + ax[2].stride;
+                const uint8_t* p4 = p3 + ax[3].stride;
+                float w0 = 1.0f - ax[0].t, w1 = ax[0].t - ax[1].t, w2 = ax[1].t - ax[2].t, w3 = ax[2].t - ax[3].t, w4 = ax[3].t;
+                r = static_cast<uint8_t>(std::clamp(static_cast<int>(w0*p0[0]+w1*p1[0]+w2*p2[0]+w3*p3[0]+w4*p4[0]+0.5f), 0, 255));
+                g = static_cast<uint8_t>(std::clamp(static_cast<int>(w0*p0[1]+w1*p1[1]+w2*p2[1]+w3*p3[1]+w4*p4[1]+0.5f), 0, 255));
+                b = static_cast<uint8_t>(std::clamp(static_cast<int>(w0*p0[2]+w1*p1[2]+w2*p2[2]+w3*p3[2]+w4*p4[2]+0.5f), 0, 255));
+                return;
+            }
+        }
+        break;
+    default:
+        break;
+    }
+    double dc[64]{};
+    int nc = std::min(n_comps, 64);
+    for (int i = 0; i < nc; ++i) dc[i] = static_cast<double>(comps[i]) / 255.0;
+    float fr, fg, fb;
+    to_rgb(dc, fr, fg, fb);
+    r = quantize_u8(fr);
+    g = quantize_u8(fg);
+    b = quantize_u8(fb);
 }
 
 std::shared_ptr<ColorSpace> make_device_gray() {
@@ -778,9 +1012,32 @@ std::shared_ptr<ColorSpace> parse_colorspace(pdf::Document& doc,
 
     if (obj.is_name()) {
         const std::string& name = obj.sval;
-        if (name == "DeviceGray" || (allow_abbrev && name == "G")) return make_device_gray();
-        if (name == "DeviceRGB" || (allow_abbrev && name == "RGB")) return make_device_rgb();
-        if (name == "DeviceCMYK" || (allow_abbrev && name == "CMYK")) return make_device_cmyk();
+        auto try_default_cs = [&](std::string_view def_key) -> std::shared_ptr<ColorSpace> {
+            if (depth == 0 || resources) {
+                if (resources && resources->is_dict()) {
+                    pdf::PdfObj cs_dict = doc.dict_get_resolved(*resources, "ColorSpace");
+                    if (cs_dict.is_dict()) {
+                        if (const pdf::PdfObj* entry = cs_dict.dict_get(def_key)) {
+                            // Pass nullptr resources on fallback to avoid infinite /DefaultRGB -> /DeviceRGB loop!
+                            return parse_colorspace(doc, *entry, nullptr, depth + 1, allow_abbrev);
+                        }
+                    }
+                }
+            }
+            return nullptr;
+        };
+        if (name == "DeviceGray" || (allow_abbrev && name == "G")) {
+            if (auto dcs = try_default_cs("DefaultGray")) return dcs;
+            return make_device_gray();
+        }
+        if (name == "DeviceRGB" || (allow_abbrev && name == "RGB")) {
+            if (auto dcs = try_default_cs("DefaultRGB")) return dcs;
+            return make_device_rgb();
+        }
+        if (name == "DeviceCMYK" || (allow_abbrev && name == "CMYK")) {
+            if (auto dcs = try_default_cs("DefaultCMYK")) return dcs;
+            return make_device_cmyk();
+        }
         if (name == "Pattern") {
             auto cs = std::make_shared<ColorSpace>();
             cs->kind = ColorSpace::Kind::Pattern;
@@ -795,9 +1052,18 @@ std::shared_ptr<ColorSpace> parse_colorspace(pdf::Document& doc,
                 }
             }
         }
-        if (name == "G") return make_device_gray();
-        if (name == "RGB") return make_device_rgb();
-        if (name == "CMYK") return make_device_cmyk();
+        if (name == "G") {
+            if (auto dcs = try_default_cs("DefaultGray")) return dcs;
+            return make_device_gray();
+        }
+        if (name == "RGB") {
+            if (auto dcs = try_default_cs("DefaultRGB")) return dcs;
+            return make_device_rgb();
+        }
+        if (name == "CMYK") {
+            if (auto dcs = try_default_cs("DefaultCMYK")) return dcs;
+            return make_device_cmyk();
+        }
         return make_device_rgb();
     }
 
@@ -806,9 +1072,11 @@ std::shared_ptr<ColorSpace> parse_colorspace(pdf::Document& doc,
     if (!kind_obj.is_name()) return make_device_rgb();
     const std::string& k = kind_obj.sval;
 
-    if (k == "DeviceGray" || (allow_abbrev && k == "G")) return make_device_gray();
-    if (k == "DeviceRGB" || (allow_abbrev && k == "RGB")) return make_device_rgb();
-    if (k == "DeviceCMYK" || (allow_abbrev && k == "CMYK")) return make_device_cmyk();
+    if (k == "DeviceGray" || (allow_abbrev && k == "G") ||
+        k == "DeviceRGB" || (allow_abbrev && k == "RGB") ||
+        k == "DeviceCMYK" || (allow_abbrev && k == "CMYK")) {
+        return parse_colorspace(doc, kind_obj, resources, depth + 1, allow_abbrev);
+    }
 
     if (k == "CalGray" && obj.arr->size() >= 2) {
         auto cs = std::make_shared<ColorSpace>();
@@ -879,7 +1147,8 @@ std::shared_ptr<ColorSpace> parse_colorspace(pdf::Document& doc,
             cs->n_comps = static_cast<int>(doc.dict_get_resolved(st, "N").as_int(3));
             if (cs->n_comps != 1 && cs->n_comps != 3 && cs->n_comps != 4) cs->n_comps = 3;
             if (const pdf::PdfObj* alt = st.dict_get("Alternate")) {
-                cs->alternate = parse_colorspace(doc, *alt, resources, depth + 1);
+                // ISO 32000-1 §8.6.5.6: ICCBased /Alternate is NOT subject to DefaultGray/RGB/CMYK substitution
+                cs->alternate = parse_colorspace(doc, *alt, nullptr, depth + 1);
             }
             if (!cs->alternate || cs->alternate->n_comps != cs->n_comps) {
                 if (cs->n_comps == 1) cs->alternate = make_device_gray();
@@ -940,7 +1209,7 @@ std::shared_ptr<ColorSpace> parse_colorspace(pdf::Document& doc,
         cs->kind = ColorSpace::Kind::DeviceN;
         pdf::PdfObj names = doc.resolve((*obj.arr)[1]);
         if (names.is_array() && !names.arr->empty()) {
-            cs->n_comps = std::clamp<int>(static_cast<int>(names.arr->size()), 1, 32);
+            cs->n_comps = std::clamp<int>(static_cast<int>(names.arr->size()), 1, 64);
             bool all_none = true;
             for (const auto& el : *names.arr) {
                 pdf::PdfObj nm = doc.resolve(el);

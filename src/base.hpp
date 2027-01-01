@@ -22,6 +22,7 @@
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <thread>
 #include <time.h>
 #include <type_traits>
@@ -40,7 +41,7 @@
 namespace orwink {
 
 inline constexpr const char* ENGINE_NAME = "OrwinkPDF";
-inline constexpr const char* ENGINE_VERSION = "0.2.0";
+inline constexpr const char* ENGINE_VERSION = "0.3.0";
 
 inline void cpu_relax() noexcept {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
@@ -455,8 +456,13 @@ public:
 
 private:
     struct Job {
+#ifdef __APPLE__
+        alignas(128) std::atomic<size_t> next{0};
+        alignas(128) std::atomic<size_t> active{0};
+#else
         alignas(64) std::atomic<size_t> next{0};
         alignas(64) std::atomic<size_t> active{0};
+#endif
         size_t count = 0;
         bool allow_slow = false;
         void* fn_ptr = nullptr;
@@ -701,13 +707,54 @@ inline void fit_dimensions(double w, double h, int side, int& wpx, int& hpx) noe
 }
 
 inline bool write_ppm(const std::string& path, int w, int h, const uint8_t* rgb) {
-    FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) return false;
-    std::fprintf(f, "P6\n%d %d\n255\n", w, h);
+    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return false;
+    char hdr[64];
+    int hlen = std::snprintf(hdr, sizeof(hdr), "P6\n%d %d\n255\n", w, h);
+    if (hlen <= 0) { ::close(fd); return false; }
     size_t total = static_cast<size_t>(w) * static_cast<size_t>(h) * 3;
-    bool ok = (std::fwrite(rgb, 1, total, f) == total);
-    std::fclose(f);
-    return ok;
+    struct iovec iov[2];
+    iov[0].iov_base = hdr;
+    iov[0].iov_len = static_cast<size_t>(hlen);
+    iov[1].iov_base = const_cast<uint8_t*>(rgb);
+    iov[1].iov_len = total;
+    size_t want = static_cast<size_t>(hlen) + total;
+    size_t written = 0;
+    int idx = 0;
+    while (written < want) {
+        // macOS Darwin writev() returns EINVAL if total iov_len exceeds INT_MAX; clamp per call to <= 1 GiB
+        struct iovec cur[2];
+        int cnt = 0;
+        size_t rem_call = 1024ULL * 1024ULL * 1024ULL;
+        for (int k = idx; k < 2 && rem_call > 0; ++k) {
+            size_t take = std::min(iov[k].iov_len, rem_call);
+            cur[cnt].iov_base = iov[k].iov_base;
+            cur[cnt].iov_len = take;
+            rem_call -= take;
+            ++cnt;
+        }
+        ssize_t n = ::writev(fd, cur, cnt);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        if (n == 0) { ::close(fd); return false; }
+        size_t un = static_cast<size_t>(n);
+        written += un;
+        while (idx < 2 && un > 0) {
+            if (un >= iov[idx].iov_len) {
+                un -= iov[idx].iov_len;
+                ++idx;
+            } else {
+                iov[idx].iov_base = static_cast<uint8_t*>(iov[idx].iov_base) + un;
+                iov[idx].iov_len -= un;
+                un = 0;
+            }
+        }
+    }
+    ::close(fd);
+    return true;
 }
 
 } // namespace orwink

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(orwinkpdf VERSION 0.2.0 LANGUAGES CXX)
+project(orwinkpdf VERSION 0.3.0 LANGUAGES CXX)
 
 option(ORWINK_NATIVE "Optimize for host CPU (-march=native / -mcpu=apple-m1)" ON)
 option(ORWINK_LTO "Enable Link-Time Optimization (IPO/LTO) in Release builds" ON)
@@ -8,6 +8,7 @@ option(ORWINK_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitiz
 find_package(Threads REQUIRED)
 
 set(ORWINK_SOURCES
+    src/cmap_tables.cpp
     src/codec_ccitt.cpp
     src/codec_jbig2.cpp
     src/codec_jpeg.cpp

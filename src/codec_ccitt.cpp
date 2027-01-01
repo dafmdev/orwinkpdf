@@ -293,7 +293,10 @@ bool decode_ccitt(std::span<const uint8_t> input, const CcittParams& params,
                 skip_eol(br);
                 if (br.peek(12) == 0x001) break; // RTC
             }
-            if (!decode_1d_line(br, cur, cols)) break;
+            if (!decode_1d_line(br, cur, cols)) {
+                if (params.rows > 0 && r < params.rows && br.eof()) emit_row(cur);
+                break;
+            }
             emit_row(cur);
             if (params.end_of_line || br.peek(12) == 0x001) skip_eol(br);
         }
@@ -308,7 +311,10 @@ bool decode_ccitt(std::span<const uint8_t> input, const CcittParams& params,
             }
             uint32_t tag = br.read1();
             bool ok = (tag == 1) ? decode_1d_line(br, cur, cols) : decode_2d_line(br, ref, cur, cols);
-            if (!ok) break;
+            if (!ok) {
+                if (params.rows > 0 && r < params.rows && br.eof()) emit_row(cur);
+                break;
+            }
             emit_row(cur);
             ref = cur;
             if (params.end_of_line || br.peek(12) == 0x001) skip_eol(br);
@@ -320,6 +326,83 @@ bool decode_ccitt(std::span<const uint8_t> input, const CcittParams& params,
         *out_consumed = std::min(input.size(), br.bit_pos / 8);
     }
     return !out.empty();
+}
+
+bool CcittRowDecoder::init(std::span<const uint8_t> input, const CcittParams& params) {
+    data_ = input.data();
+    size_ = input.size();
+    bit_pos_ = 0;
+    params_ = params;
+    rows_done_ = 0;
+    eof_ = false;
+    if (params_.columns <= 0 || params_.columns > 4'000'000) return false;
+    max_rows_ = (params_.rows > 0) ? params_.rows : 262144;
+    row_bytes_ = static_cast<size_t>((params_.columns + 7) / 8);
+    ref_.assign(static_cast<size_t>(params_.columns), 0);
+    cur_.assign(static_cast<size_t>(params_.columns), 0);
+    if (params_.K >= 0) {
+        FaxBitReader br{data_, size_, bit_pos_};
+        if (params_.end_of_line || br.peek(12) == 0x001) {
+            skip_eol(br);
+            bit_pos_ = br.bit_pos;
+        }
+    }
+    return true;
+}
+
+bool CcittRowDecoder::next_row(uint8_t* out_row_bytes) {
+    if (eof_ || rows_done_ >= max_rows_) return false;
+    FaxBitReader br{data_, size_, bit_pos_};
+    if (br.eof()) { eof_ = true; return false; }
+
+    const int cols = params_.columns;
+    bool ok = false;
+    if (params_.K < 0) {
+        if (params_.encoded_byte_align && rows_done_ > 0) br.align_byte();
+        if (br.peek(24) == 0x001001) { br.skip(24); bit_pos_ = br.bit_pos; eof_ = true; return false; }
+        ok = decode_2d_line(br, ref_, cur_, cols);
+        if (ok) ref_.swap(cur_);
+        // Note: swap puts decoded row into ref_, so pack from ref_ when ok!
+    } else if (params_.K == 0) {
+        if (params_.encoded_byte_align && rows_done_ > 0) br.align_byte();
+        if (br.peek(12) == 0x001) {
+            skip_eol(br);
+            if (br.peek(12) == 0x001) { bit_pos_ = br.bit_pos; eof_ = true; return false; }
+        }
+        ok = decode_1d_line(br, cur_, cols);
+        if (ok && (params_.end_of_line || br.peek(12) == 0x001)) skip_eol(br);
+    } else {
+        if (params_.encoded_byte_align && rows_done_ > 0) br.align_byte();
+        if (br.peek(12) == 0x001) {
+            skip_eol(br);
+            if (br.peek(12) == 0x001) { bit_pos_ = br.bit_pos; eof_ = true; return false; }
+        }
+        uint32_t tag = br.read1();
+        ok = (tag == 1) ? decode_1d_line(br, cur_, cols) : decode_2d_line(br, ref_, cur_, cols);
+        if (ok) {
+            ref_ = cur_;
+            if (params_.end_of_line || br.peek(12) == 0x001) skip_eol(br);
+        }
+    }
+    bit_pos_ = br.bit_pos;
+    if (!ok) {
+        eof_ = true;
+        return false;
+    }
+
+    const std::vector<uint8_t>& src_row = (params_.K < 0) ? ref_ : cur_;
+    std::memset(out_row_bytes, 0, row_bytes_);
+    if (params_.black_is_1) {
+        for (int x = 0; x < cols; ++x) {
+            if (src_row[x]) out_row_bytes[x >> 3] |= static_cast<uint8_t>(0x80u >> (x & 7));
+        }
+    } else {
+        for (int x = 0; x < cols; ++x) {
+            if (!src_row[x]) out_row_bytes[x >> 3] |= static_cast<uint8_t>(0x80u >> (x & 7));
+        }
+    }
+    ++rows_done_;
+    return true;
 }
 
 } // namespace orwink::codecs

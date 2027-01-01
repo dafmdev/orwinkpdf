@@ -18,6 +18,7 @@ bool decode_flate_parallel(std::span<const uint8_t> in, std::vector<uint8_t>& ou
 bool inflate_parallel_streaming(
     std::span<const uint8_t> in,
     const std::function<bool(std::span<const uint8_t> chunk, size_t comp_consumed)>& on_chunk,
-    size_t window_comp_bytes = 16ULL * 1024 * 1024);
+    size_t window_comp_bytes = 16ULL * 1024 * 1024,
+    size_t max_total_out = SIZE_MAX);
 
 } // namespace orwink::filters
